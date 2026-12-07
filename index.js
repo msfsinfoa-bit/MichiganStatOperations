@@ -1,0 +1,1390 @@
+
+require('dotenv').config();
+
+const http = require('node:http');
+
+const {
+  Client,
+  GatewayIntentBits,
+  Partials,
+  MessageFlags,
+  PermissionsBitField,
+  ChannelType,
+  ButtonBuilder,
+  ButtonStyle,
+  ActionRowBuilder,
+  StringSelectMenuBuilder,
+  ContainerBuilder,
+  TextDisplayBuilder,
+  MediaGalleryBuilder,
+  SlashCommandBuilder,
+  REST,
+  Routes,
+} = require('discord.js');
+
+const E = process.env;
+const PREFIX = '!';
+const V2 = MessageFlags.IsComponentsV2;
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+  ],
+  partials: [Partials.Channel, Partials.Message],
+});
+
+const activeTickets = new Set();
+const sessionMessages = new Map();
+
+const TICKET_TYPES = {
+  management: {
+    name: 'Management Ticket',
+    category: E.MANAGEMENT_CATEGORY_ID,
+    role: E.MANAGEMENT_ROLE_ID,
+  },
+  report: {
+    name: 'Report Ticket',
+    category: E.REPORT_CATEGORY_ID,
+    role: E.REPORT_ROLE_ID,
+  },
+  general: {
+    name: 'General Support',
+    category: E.GENERAL_CATEGORY_ID,
+    role: E.GENERAL_SUPPORT_ROLE_ID,
+  },
+};
+
+const PRIORITIES = ['Bank Robbery', 'Jewelry Robbery', 'Hostage Scene'];
+
+const SESSION_REFRESH_MS = 30_000;
+const PLAYER_CAPACITY = 30;
+const QUEUE_CAPACITY = 30;
+
+// ==========================================
+// RENDER WEB SERVER
+// ==========================================
+
+const PORT = Number(process.env.PORT) || 10000;
+
+const webServer = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+
+    return res.end(JSON.stringify({
+      status: 'online',
+      bot: client.isReady() ? 'connected' : 'connecting',
+      server: 'Michigan State Roleplay',
+    }));
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/plain; charset=utf-8',
+  });
+
+  res.end('Michigan State Roleplay Bot is running!');
+});
+
+webServer.listen(PORT, '0.0.0.0', () => {
+  console.log(`HTTP server listening on port ${PORT}`);
+});
+
+// ==========================================
+// GENERAL HELPERS
+// ==========================================
+
+function isValidUrl(value) {
+  if (!value) return false;
+
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function banner(environmentVariable) {
+  const value = E[environmentVariable];
+  return isValidUrl(value) ? value : '';
+}
+
+function v2Options(container, ephemeral = false) {
+  return {
+    components: [container],
+    flags: V2 | (ephemeral ? MessageFlags.Ephemeral : 0),
+  };
+}
+
+async function replyV2(interaction, container, ephemeral = true) {
+  const options = v2Options(container, ephemeral);
+
+  if (interaction.deferred) {
+    return interaction.editReply({
+      components: [container],
+    });
+  }
+
+  if (interaction.replied) {
+    return interaction.followUp(options);
+  }
+
+  return interaction.reply(options);
+}
+
+function createPanel(title, description, bannerUrl = '', extra = []) {
+  const container = new ContainerBuilder();
+
+  if (isValidUrl(bannerUrl)) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems({
+        media: { url: bannerUrl },
+      })
+    );
+  }
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(`# ${title}\n${description}`)
+  );
+
+  for (const component of extra) {
+    if (component) {
+      container.addActionRowComponents(component);
+    }
+  }
+
+  if (isValidUrl(E.FOOTER_IMAGE)) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems({
+        media: { url: E.FOOTER_IMAGE },
+      })
+    );
+  }
+
+  return container;
+}
+
+function errorMessage(message) {
+  return createPanel('Something went wrong', message);
+}
+
+function successMessage(message) {
+  return createPanel('Successful', message);
+}
+
+function isStaff(member) {
+  if (!member) return false;
+
+  return (
+    member.permissions?.has(PermissionsBitField.Flags.Administrator) ||
+    member.permissions?.has(PermissionsBitField.Flags.ManageGuild)
+  );
+}
+
+function roleMention(roleId) {
+  return roleId ? `<@&${roleId}>` : '';
+}
+
+function safeText(value, maxLength = 1800) {
+  return String(value ?? '')
+    .replace(/@everyone/g, '@\u200beveryone')
+    .replace(/@here/g, '@\u200bhere')
+    .slice(0, maxLength);
+}
+
+// ==========================================
+// ER:LC API
+// ==========================================
+
+async function getERLCData() {
+  if (!E.ERLC_API_KEY) {
+    throw new Error('ERLC_API_KEY is missing from the environment.');
+  }
+
+  const response = await fetch(
+    'https://api.erlc.gg/v2/server?Players=true&Queue=true',
+    {
+      headers: {
+        'server-key': E.ERLC_API_KEY,
+      },
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(`ER:LC API returned HTTP ${response.status}`);
+  }
+
+  return response.json();
+}
+
+function getPlayers(data) {
+  const players = data.Players || data.players || [];
+  return Array.isArray(players) ? players : [];
+}
+
+function getQueue(data) {
+  const queue = data.Queue || data.queue || [];
+  return Array.isArray(queue) ? queue : [];
+}
+
+function playerName(player) {
+  if (typeof player === 'string') return player;
+
+  return player.Player || player.Username || player.Name || 'Unknown';
+}
+
+function queueName(item) {
+  if (typeof item === 'string') return item;
+
+  return (
+    item.Username ||
+    item.Player ||
+    item.Name ||
+    item.UserId ||
+    'Unknown'
+  );
+}
+
+function formatList(items, formatter, max = 20) {
+  if (!items.length) return 'None';
+
+  const displayed = items.slice(0, max).map(formatter);
+  const remaining = items.length - displayed.length;
+
+  if (remaining > 0) {
+    displayed.push(`...and ${remaining} more`);
+  }
+
+  return displayed.join('\n');
+}
+
+// ==========================================
+// VERIFICATION PANEL
+// ==========================================
+
+async function sendVerificationPanel(channel) {
+  if (!isValidUrl(E.MELONLY_VERIFY_URL)) {
+    throw new Error('MELONLY_VERIFY_URL is missing or invalid in the environment.');
+  }
+
+  const verifyButton = new ButtonBuilder()
+    .setLabel('Verify')
+    .setStyle(ButtonStyle.Link)
+    .setURL(E.MELONLY_VERIFY_URL);
+
+  const row = new ActionRowBuilder().addComponents(verifyButton);
+
+  const container = createPanel(
+    'Verification',
+    'Welcome to **Michigan State Roleplay**!\n\n' +
+      'To ensure a seamless experience and allow our systems to properly ' +
+      'integrate with your account, all members must complete our verification ' +
+      'process before accessing our full resources and services.\n\n' +
+      'Please click the button below to begin your verification.',
+    banner('VERIFICATION_BANNER'),
+    [row]
+  );
+
+  return channel.send(v2Options(container));
+}
+
+// ==========================================
+// SESSION PANEL
+// ==========================================
+
+function sessionButtonRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('session_refresh')
+      .setLabel('Refresh')
+      .setEmoji(E.REFRESH_EMOJI || '🔄')
+      .setStyle(ButtonStyle.Secondary)
+  );
+}
+
+async function buildSessionPanel() {
+  let players = [];
+  let queue = [];
+  let available = false;
+
+  try {
+    const data = await getERLCData();
+    players = getPlayers(data);
+    queue = getQueue(data);
+    available = true;
+  } catch (error) {
+    console.error('ER:LC session information failed:', error.message);
+  }
+
+  const playerCount = players.length;
+  const queueCount = queue.length;
+
+  const playerText = available
+    ? formatList(players, playerName, 20) === 'None'
+      ? 'No players online.'
+      : formatList(players, playerName, 20)
+    : 'Unable to retrieve player information.';
+
+  const queueText = available
+    ? formatList(queue, queueName, 15) === 'None'
+      ? 'No players in queue.'
+      : formatList(queue, queueName, 15)
+    : 'Unable to retrieve queue information.';
+
+  const updatedAt = Math.floor(Date.now() / 1000);
+
+  const description = [
+    '## Server Status',
+    `**Players:** ${available ? playerCount : 'Unavailable'}/${PLAYER_CAPACITY}`,
+    `**Queue:** ${available ? queueCount : 'Unavailable'}/${QUEUE_CAPACITY}`,
+    '',
+    '## In-Game Players',
+    '```text',
+    playerText,
+    '```',
+    '',
+    '## Server Queue',
+    '```text',
+    queueText,
+    '```',
+    '',
+    `-# Last updated: <t:${updatedAt}:R>`,
+  ].join('\n');
+
+  return createPanel(
+    'Michigan State Roleplay | Sessions',
+    description,
+    banner('SESSION_BANNER'),
+    [sessionButtonRow()]
+  );
+}
+
+async function refreshSessionMessage(message) {
+  const container = await buildSessionPanel();
+
+  await message.edit({
+    components: [container],
+  });
+}
+
+async function sendSessionPanel(channel) {
+  const container = await buildSessionPanel();
+  const message = await channel.send(v2Options(container));
+
+  sessionMessages.set(message.id, {
+    channelId: channel.id,
+    messageId: message.id,
+  });
+
+  return message;
+}
+
+async function refreshAllSessionPanels() {
+  for (const [messageId, saved] of sessionMessages) {
+    try {
+      const channel = await client.channels.fetch(saved.channelId);
+
+      if (!channel || !channel.isTextBased() || !channel.messages) {
+        sessionMessages.delete(messageId);
+        continue;
+      }
+
+      const message = await channel.messages.fetch(messageId);
+      await refreshSessionMessage(message);
+    } catch (error) {
+      console.error(`Session panel ${messageId} refresh failed:`, error.message);
+      sessionMessages.delete(messageId);
+    }
+  }
+}
+
+// ==========================================
+// TICKET PANEL
+// ==========================================
+
+function ticketMenu() {
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId('ticket_create')
+    .setPlaceholder('Select a ticket category')
+    .addOptions(
+      {
+        label: 'Management Ticket',
+        value: 'management',
+        description: 'Contact the management team.',
+      },
+      {
+        label: 'Report Ticket',
+        value: 'report',
+        description: 'Report a member or incident.',
+      },
+      {
+        label: 'General Support',
+        value: 'general',
+        description: 'Get general assistance.',
+      }
+    );
+
+  return new ActionRowBuilder().addComponents(menu);
+}
+
+async function sendTicketPanel(channel) {
+  const container = createPanel(
+    'Michigan State Roleplay | Support',
+    '## Need assistance?\n' +
+      'Welcome to our support centre!\n\n' +
+      'Select the appropriate ticket category below. ' +
+      'Our team will assist you as soon as possible.\n\n' +
+      '**Available departments:**\n' +
+      '- Management Support\n' +
+      '- Member Reports\n' +
+      '- General Support',
+    banner('TICKET_BANNER'),
+    [ticketMenu()]
+  );
+
+  return channel.send(v2Options(container));
+}
+
+async function createTicket(interaction, type) {
+  const config = TICKET_TYPES[type];
+
+  if (!config || !config.category) {
+    return replyV2(
+      interaction,
+      errorMessage('This ticket category has not been configured.')
+    );
+  }
+
+  const key = `${interaction.guild.id}-${interaction.user.id}`;
+
+  if (activeTickets.has(key)) {
+    return replyV2(interaction, errorMessage('You already have an open ticket.'));
+  }
+
+  const existing = interaction.guild.channels.cache.find(
+    channel => channel.topic?.includes(`Ticket owner: ${interaction.user.id}`)
+  );
+
+  if (existing) {
+    activeTickets.add(key);
+
+    return replyV2(
+      interaction,
+      errorMessage(`You already have an open ticket: ${existing}`)
+    );
+  }
+
+  const category = await interaction.guild.channels
+    .fetch(config.category)
+    .catch(() => null);
+
+  if (!category || category.type !== ChannelType.GuildCategory) {
+    return replyV2(
+      interaction,
+      errorMessage('The configured ticket category does not exist.')
+    );
+  }
+
+  await interaction.deferReply({
+    flags: MessageFlags.Ephemeral | V2,
+  });
+
+  const safeName =
+    interaction.user.username
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .slice(0, 20) || 'member';
+
+  const permissionOverwrites = [
+    {
+      id: interaction.guild.id,
+      deny: [PermissionsBitField.Flags.ViewChannel],
+    },
+    {
+      id: interaction.user.id,
+      allow: [
+        PermissionsBitField.Flags.ViewChannel,
+        PermissionsBitField.Flags.SendMessages,
+        PermissionsBitField.Flags.ReadMessageHistory,
+        PermissionsBitField.Flags.AttachFiles,
+      ],
+    },
+  ];
+
+  if (config.role) {
+    permissionOverwrites.push({
+      id: config.role,
+      allow: [
+        PermissionsBitField.Flags.ViewChannel,
+        PermissionsBitField.Flags.SendMessages,
+        PermissionsBitField.Flags.ReadMessageHistory,
+      ],
+    });
+  }
+
+  const channel = await interaction.guild.channels.create({
+    name: `ticket-${safeName}`,
+    type: ChannelType.GuildText,
+    parent: category.id,
+    permissionOverwrites,
+    topic: `Ticket owner: ${interaction.user.id}`,
+    reason: `Ticket created by ${interaction.user.tag}`,
+  });
+
+  activeTickets.add(key);
+
+  const closeButton = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('ticket_close')
+      .setLabel('Close Ticket')
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  const mentionText = config.role ? `${roleMention(config.role)}\n\n` : '';
+
+  const container = createPanel(
+    config.name,
+    `${mentionText}Welcome ${interaction.user}!\n\n` +
+      'Your ticket has been created successfully.\n' +
+      'Please explain your request and a member of our team will assist you.\n\n' +
+      `**Opened by:** ${interaction.user.tag}`,
+    banner('TICKET_BANNER'),
+    [closeButton]
+  );
+
+  await channel.send({
+    ...v2Options(container),
+    allowedMentions: {
+      parse: [],
+      roles: config.role ? [config.role] : [],
+      users: [interaction.user.id],
+    },
+  });
+
+  await replyV2(
+    interaction,
+    successMessage(`Your ticket has been created: ${channel}`)
+  );
+}
+
+// ==========================================
+// PRIORITY PANEL
+// ==========================================
+
+function priorityMenu() {
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId('priority_request')
+    .setPlaceholder('Select a priority request')
+    .addOptions(
+      PRIORITIES.map(priority => ({
+        label: priority,
+        value: priority,
+        description: `Request priority for ${priority}`,
+      }))
+    );
+
+  return new ActionRowBuilder().addComponents(menu);
+}
+
+async function sendPriorityPanel(channel) {
+  const container = createPanel(
+    'Michigan State Roleplay | Priority Requests',
+    '## Request Priority\n' +
+      'Use the dropdown below to request priority for an active scenario.\n\n' +
+      '**Available priorities:**\n' +
+      '- Bank Robbery\n' +
+      '- Jewelry Robbery\n' +
+      '- Hostage Scene\n\n' +
+      '-# Requests are subject to staff approval.',
+    banner('PRIORITY_BANNER'),
+    [priorityMenu()]
+  );
+
+  return channel.send(v2Options(container));
+}
+
+// ==========================================
+// MODERATION COMMANDS
+// ==========================================
+
+function moderationCommands() {
+  return [
+    new SlashCommandBuilder()
+      .setName('kick')
+      .setDescription('Kick a member.')
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('ban')
+      .setDescription('Ban a member.')
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('timeout')
+      .setDescription('Timeout a member.')
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
+      .addIntegerOption(o =>
+        o.setName('minutes')
+          .setDescription('Duration in minutes')
+          .setRequired(true)
+          .setMinValue(1)
+          .setMaxValue(40320)
+      )
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('warn')
+      .setDescription('Warn a member.')
+      .addUserOption(o =>
+        o.setName('user').setDescription('Member').setRequired(true)
+      )
+      .addStringOption(o =>
+        o.setName('reason').setDescription('Reason').setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('clear')
+      .setDescription('Delete messages.')
+      .addIntegerOption(o =>
+        o.setName('amount')
+          .setDescription('Number of messages')
+          .setRequired(true)
+          .setMinValue(1)
+          .setMaxValue(100)
+      ),
+  ];
+}
+
+// ==========================================
+// PROMOTION AND INFRACTION PANELS
+// ==========================================
+
+function recordPanel(title, intro, fields) {
+  return createPanel(
+    title,
+    `${intro}\n\n${fields.join('\n')}\n\n-# Michigan State Roleplay | Staff Records`,
+    banner('STAFF_BANNER')
+  );
+}
+
+// ==========================================
+// SLASH COMMANDS
+// ==========================================
+
+const commands = [
+  ...moderationCommands(),
+
+  new SlashCommandBuilder()
+    .setName('ping')
+    .setDescription('Check the bot latency.'),
+
+  new SlashCommandBuilder()
+    .setName('userinfo')
+    .setDescription('View information about a member.')
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member to inspect')
+    ),
+
+  new SlashCommandBuilder()
+    .setName('avatar')
+    .setDescription('View a member avatar.')
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member')
+    ),
+
+  new SlashCommandBuilder()
+    .setName('serverinfo')
+    .setDescription('View Discord server information.'),
+
+  new SlashCommandBuilder()
+    .setName('8ball')
+    .setDescription('Ask the magic 8 ball.')
+    .addStringOption(o =>
+      o.setName('question').setDescription('Your question').setRequired(true)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('coinflip')
+    .setDescription('Flip a coin.'),
+
+  new SlashCommandBuilder()
+    .setName('roll')
+    .setDescription('Roll a dice.')
+    .addIntegerOption(o =>
+      o.setName('sides')
+        .setDescription('Number of sides')
+        .setMinValue(2)
+        .setMaxValue(100)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('promote')
+    .setDescription('Issue a promotion announcement.')
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member promoted').setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('rank').setDescription('New rank').setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('reason').setDescription('Reason').setRequired(true)
+    ),
+
+  new SlashCommandBuilder()
+    .setName('infraction')
+    .setDescription('Issue an employee infraction.')
+    .addUserOption(o =>
+      o.setName('user').setDescription('Member').setRequired(true)
+    )
+    .addStringOption(o =>
+      o.setName('type')
+        .setDescription('Infraction type')
+        .setRequired(true)
+        .addChoices(
+          { name: 'Warning', value: 'Warning' },
+          { name: 'Strike', value: 'Strike' },
+          { name: 'Suspension', value: 'Suspension' },
+          { name: 'Termination', value: 'Termination' }
+        )
+    )
+    .addStringOption(o =>
+      o.setName('reason').setDescription('Reason').setRequired(true)
+    ),
+];
+
+// ==========================================
+// REGISTER SLASH COMMANDS
+// ==========================================
+
+async function registerCommands() {
+  const rest = new REST({ version: '10' }).setToken(E.DISCORD_TOKEN);
+
+  const route = E.GUILD_ID
+    ? Routes.applicationGuildCommands(E.CLIENT_ID, E.GUILD_ID)
+    : Routes.applicationCommands(E.CLIENT_ID);
+
+  await rest.put(route, {
+    body: commands.map(command => command.toJSON()),
+  });
+
+  console.log('Slash commands registered.');
+}
+
+// ==========================================
+// PREFIX COMMANDS
+// ==========================================
+
+client.on('messageCreate', async message => {
+  if (!message.guild || message.author.bot) return;
+
+  const content = message.content.trim();
+
+  try {
+    if (content === `${PREFIX}verifypanel`) {
+      if (!isStaff(message.member)) return;
+
+      await sendVerificationPanel(message.channel);
+      await message.delete().catch(() => {});
+      return;
+    }
+
+    if (content === `${PREFIX}sessionpanel`) {
+      if (!isStaff(message.member)) return;
+
+      await sendSessionPanel(message.channel);
+      await message.delete().catch(() => {});
+      return;
+    }
+
+    if (content === `${PREFIX}ticketpanel`) {
+      if (!isStaff(message.member)) return;
+
+      await sendTicketPanel(message.channel);
+      await message.delete().catch(() => {});
+      return;
+    }
+
+    if (content === `${PREFIX}prtypanel`) {
+      if (!isStaff(message.member)) return;
+
+      await sendPriorityPanel(message.channel);
+      await message.delete().catch(() => {});
+      return;
+    }
+
+    if (content.startsWith(`${PREFIX}say `)) {
+      if (!isStaff(message.member)) return;
+
+      const text = content.slice(5).trim();
+      if (!text) return;
+
+      await message.delete().catch(() => {});
+
+      await message.channel.send({
+        content: safeText(text),
+        allowedMentions: {
+          parse: ['users', 'roles'],
+        },
+      });
+    }
+  } catch (error) {
+    console.error('Prefix command error:', error);
+
+    await message.channel
+      .send('An error occurred while running that command.')
+      .catch(() => {});
+  }
+});
+
+// ==========================================
+// INTERACTION HANDLER
+// ==========================================
+
+client.on('interactionCreate', async interaction => {
+  try {
+    // BUTTONS
+    if (interaction.isButton()) {
+      if (interaction.customId === 'session_refresh') {
+        await interaction.deferUpdate();
+        await refreshSessionMessage(interaction.message);
+        return;
+      }
+
+      if (interaction.customId === 'ticket_close') {
+        const ownerId = interaction.channel.topic
+          ?.match(/Ticket owner: (\d+)/)?.[1];
+
+        if (
+          interaction.user.id !== ownerId &&
+          !isStaff(interaction.member)
+        ) {
+          return replyV2(
+            interaction,
+            errorMessage('You cannot close this ticket.')
+          );
+        }
+
+        if (ownerId) {
+          activeTickets.delete(`${interaction.guild.id}-${ownerId}`);
+        }
+
+        await replyV2(
+          interaction,
+          successMessage('This ticket will be deleted in 5 seconds.')
+        );
+
+        setTimeout(() => {
+          interaction.channel.delete().catch(console.error);
+        }, 5000);
+
+        return;
+      }
+
+      if (
+        interaction.customId.startsWith('priority_approve_') ||
+        interaction.customId.startsWith('priority_deny_')
+      ) {
+        if (!isStaff(interaction.member)) {
+          return replyV2(
+            interaction,
+            errorMessage('You do not have permission to manage priority requests.')
+          );
+        }
+
+        const approved = interaction.customId.startsWith('priority_approve_');
+        const prefix = approved
+          ? 'priority_approve_'
+          : 'priority_deny_';
+
+        const userId = interaction.customId.slice(prefix.length);
+        const requestUser = await client.users.fetch(userId).catch(() => null);
+
+        if (requestUser) {
+          const dmContainer = createPanel(
+            `Priority ${approved ? 'Approved' : 'Denied'}`,
+            `Your priority request has been **${approved ? 'approved' : 'denied'}** by ${interaction.user}.`,
+            banner('PRIORITY_BANNER')
+          );
+
+          await requestUser.send(v2Options(dmContainer)).catch(() => {});
+        }
+
+        const disabledRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId('priority_completed')
+            .setLabel(approved ? 'Approved' : 'Denied')
+            .setStyle(approved ? ButtonStyle.Success : ButtonStyle.Danger)
+            .setDisabled(true)
+        );
+
+        const updatedContainer = createPanel(
+          'Priority Request',
+          `**Status:** ${approved ? 'Approved' : 'Denied'}\n**Handled by:** ${interaction.user}`,
+          banner('PRIORITY_BANNER'),
+          [disabledRow]
+        );
+
+        await interaction.update({
+          components: [updatedContainer],
+        });
+
+        return;
+      }
+    }
+
+    // SELECT MENUS
+    if (interaction.isStringSelectMenu()) {
+      if (interaction.customId === 'ticket_create') {
+        await createTicket(interaction, interaction.values[0]);
+        return;
+      }
+
+      if (interaction.customId === 'priority_request') {
+        const priority = interaction.values[0];
+
+        const channel = await interaction.guild.channels
+          .fetch(E.PRIORITY_REQUEST_CHANNEL_ID)
+          .catch(() => null);
+
+        if (!channel || !channel.isTextBased()) {
+          return replyV2(
+            interaction,
+            errorMessage('Priority request channel is not configured.')
+          );
+        }
+
+        const buttons = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`priority_approve_${interaction.user.id}`)
+            .setLabel('Approve')
+            .setStyle(ButtonStyle.Success),
+          new ButtonBuilder()
+            .setCustomId(`priority_deny_${interaction.user.id}`)
+            .setLabel('Deny')
+            .setStyle(ButtonStyle.Danger)
+        );
+
+        const container = createPanel(
+          'New Priority Request',
+          `**Requested by:** ${interaction.user}\n**Priority:** ${priority}\n**Status:** Pending`,
+          banner('PRIORITY_BANNER'),
+          [buttons]
+        );
+
+        await channel.send({
+          ...v2Options(container),
+          allowedMentions: { parse: [] },
+        });
+
+        await replyV2(
+          interaction,
+          successMessage('Your priority request has been submitted.')
+        );
+
+        return;
+      }
+    }
+
+    // SLASH COMMANDS
+    if (!interaction.isChatInputCommand()) return;
+
+    const command = interaction.commandName;
+
+    const staffCommands = [
+      'ban',
+      'kick',
+      'timeout',
+      'warn',
+      'clear',
+      'promote',
+      'infraction',
+    ];
+
+    if (
+      staffCommands.includes(command) &&
+      !isStaff(interaction.member)
+    ) {
+      return replyV2(
+        interaction,
+        errorMessage('You do not have permission to use this command.')
+      );
+    }
+
+    if (command === 'ping') {
+      return replyV2(
+        interaction,
+        createPanel('Pong!', `**API Latency:** ${client.ws.ping}ms`)
+      );
+    }
+
+    if (command === 'kick') {
+      const user = interaction.options.getUser('user');
+      const reason = interaction.options.getString('reason');
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
+
+      if (!member || !member.kickable) {
+        return replyV2(
+          interaction,
+          errorMessage('I cannot kick this member.')
+        );
+      }
+
+      await member.kick(reason);
+
+      return replyV2(
+        interaction,
+        successMessage(`**${user.tag}** was kicked.\n**Reason:** ${reason}`)
+      );
+    }
+
+    if (command === 'ban') {
+      const user = interaction.options.getUser('user');
+      const reason = interaction.options.getString('reason');
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
+
+      if (member && !member.bannable) {
+        return replyV2(
+          interaction,
+          errorMessage('I cannot ban this member.')
+        );
+      }
+
+      await interaction.guild.members.ban(user.id, { reason });
+
+      return replyV2(
+        interaction,
+        successMessage(`**${user.tag}** was banned.\n**Reason:** ${reason}`)
+      );
+    }
+
+    if (command === 'timeout') {
+      const user = interaction.options.getUser('user');
+      const minutes = interaction.options.getInteger('minutes');
+      const reason = interaction.options.getString('reason');
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
+
+      if (!member || !member.moderatable) {
+        return replyV2(
+          interaction,
+          errorMessage('I cannot timeout this member.')
+        );
+      }
+
+      await member.timeout(minutes * 60 * 1000, reason);
+
+      return replyV2(
+        interaction,
+        successMessage(
+          `**${user.tag}** was timed out for **${minutes} minutes**.\n**Reason:** ${reason}`
+        )
+      );
+    }
+
+    if (command === 'warn') {
+      const user = interaction.options.getUser('user');
+      const reason = interaction.options.getString('reason');
+
+      const container = createPanel(
+        'Warning Issued',
+        `**User:** ${user}\n**Reason:** ${reason}\n**Issued by:** ${interaction.user}`,
+        banner('STAFF_BANNER')
+      );
+
+      const dm = await user.send(v2Options(container)).catch(() => null);
+
+      return replyV2(
+        interaction,
+        successMessage(
+          `Warning issued to ${user}.\nMember DM: ${dm ? 'Delivered' : 'Could not deliver'}`
+        )
+      );
+    }
+
+    if (command === 'clear') {
+      const amount = interaction.options.getInteger('amount');
+
+      await interaction.deferReply({
+        flags: MessageFlags.Ephemeral | V2,
+      });
+
+      const deleted = await interaction.channel.bulkDelete(amount, true);
+
+      return replyV2(
+        interaction,
+        successMessage(`Deleted **${deleted.size} messages**.`)
+      );
+    }
+
+    if (command === 'userinfo') {
+      const user = interaction.options.getUser('user') || interaction.user;
+      const member = await interaction.guild.members
+        .fetch(user.id)
+        .catch(() => null);
+
+      const container = createPanel(
+        'User Information',
+        `**Username:** ${user.tag}\n` +
+          `**User ID:** ${user.id}\n` +
+          `**Account Created:** <t:${Math.floor(user.createdTimestamp / 1000)}:F>\n` +
+          `**Joined Server:** ${
+            member
+              ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:F>`
+              : 'Not a member'
+          }`
+      );
+
+      return replyV2(interaction, container);
+    }
+
+    if (command === 'avatar') {
+      const user = interaction.options.getUser('user') || interaction.user;
+
+      const container = createPanel(
+        'Avatar',
+        `[Open full-size avatar](${user.displayAvatarURL({ size: 1024 })})`
+      );
+
+      return replyV2(interaction, container);
+    }
+
+    if (command === 'serverinfo') {
+      const guild = interaction.guild;
+
+      return replyV2(
+        interaction,
+        createPanel(
+          'Server Information',
+          `**Name:** ${guild.name}\n` +
+            `**Members:** ${guild.memberCount}\n` +
+            `**Created:** <t:${Math.floor(guild.createdTimestamp / 1000)}:F>\n` +
+            `**Owner:** <@${guild.ownerId}>`
+        )
+      );
+    }
+
+    if (command === '8ball') {
+      const answers = [
+        'Absolutely!',
+        'Definitely not.',
+        'It is likely.',
+        'Ask again later.',
+        'Without a doubt.',
+        'I would not count on it.',
+        'Signs point to yes.',
+      ];
+
+      const answer = answers[Math.floor(Math.random() * answers.length)];
+
+      return replyV2(
+        interaction,
+        createPanel(
+          'Magic 8 Ball',
+          `**Question:** ${interaction.options.getString('question')}\n\n**Answer:** ${answer}`
+        )
+      );
+    }
+
+    if (command === 'coinflip') {
+      const result = Math.random() < 0.5 ? 'Heads' : 'Tails';
+
+      return replyV2(
+        interaction,
+        createPanel('Coin Flip', `The result is **${result}**!`)
+      );
+    }
+
+    if (command === 'roll') {
+      const sides = interaction.options.getInteger('sides') || 6;
+      const result = Math.floor(Math.random() * sides) + 1;
+
+      return replyV2(
+        interaction,
+        createPanel('Dice Roll', `You rolled **${result}** (1-${sides}).`)
+      );
+    }
+
+    if (command === 'promote') {
+      const user = interaction.options.getUser('user');
+      const rank = interaction.options.getString('rank');
+      const reason = interaction.options.getString('reason');
+
+      const container = recordPanel(
+        'Employee Promotion',
+        'A staff promotion has been issued!',
+        [
+          '## Promotion Information',
+          `**User:** ${user}`,
+          `**New Rank:** ${rank}`,
+          '',
+          '## Reason',
+          reason,
+          '',
+          `**Promoted by:** ${interaction.user}`,
+          `**Date:** <t:${Math.floor(Date.now() / 1000)}:F>`,
+        ]
+      );
+
+      const channel = await interaction.guild.channels
+        .fetch(E.PROMOTION_CHANNEL_ID)
+        .catch(() => null);
+
+      if (!channel || !channel.isTextBased()) {
+        return replyV2(
+          interaction,
+          errorMessage('Promotion channel is not configured.')
+        );
+      }
+
+      await channel.send(v2Options(container));
+
+      return replyV2(
+        interaction,
+        successMessage('Promotion announcement published.')
+      );
+    }
+
+    if (command === 'infraction') {
+      const user = interaction.options.getUser('user');
+      const type = interaction.options.getString('type');
+      const reason = interaction.options.getString('reason');
+
+      const id = Math.random().toString(36).substring(2, 6).toUpperCase();
+
+      const container = recordPanel(
+        'Employee Infraction',
+        'An infraction has been issued towards your account. Please review the details below and comply with the server rules.',
+        [
+          '## Infraction Information',
+          `**User:** ${user}`,
+          `**Infraction Type:** **${type}**`,
+          '',
+          '## Reason',
+          `\`${safeText(reason, 500)}\``,
+          '',
+          `-# Infraction ID: ${id}`,
+          `-# Issued by: ${interaction.user}`,
+          `-# Date: <t:${Math.floor(Date.now() / 1000)}:F>`,
+        ]
+      );
+
+      const channel = await interaction.guild.channels
+        .fetch(E.INFRACTION_CHANNEL_ID)
+        .catch(() => null);
+
+      if (!channel || !channel.isTextBased()) {
+        return replyV2(
+          interaction,
+          errorMessage('Infraction channel is not configured.')
+        );
+      }
+
+      await channel.send(v2Options(container));
+
+      const dm = await user.send(v2Options(container)).catch(() => null);
+
+      return replyV2(
+        interaction,
+        successMessage(
+          `Infraction published.\nMember DM: ${dm ? 'Delivered' : 'Could not deliver'}`
+        )
+      );
+    }
+  } catch (error) {
+    console.error('Interaction error:', error);
+
+    const errorContainer = errorMessage(
+      'Something went wrong while processing this request. Please contact an administrator.'
+    );
+
+    await replyV2(interaction, errorContainer).catch(() => {});
+  }
+});
+
+// ==========================================
+// READY
+// ==========================================
+
+client.once('clientReady', async () => {
+  const statusTypes = {
+    PLAYING: 0,
+    STREAMING: 1,
+    LISTENING: 2,
+    WATCHING: 3,
+    COMPETING: 5,
+  };
+
+  client.user.setPresence({
+    activities: [
+      {
+        name: E.BOT_STATUS || 'Michigan State Roleplay',
+        type: statusTypes[E.BOT_STATUS_TYPE?.toUpperCase()] ?? 3,
+      },
+    ],
+    status: E.BOT_STATUS_STATE || 'online',
+  });
+
+  console.log(`Logged in as ${client.user.tag}`);
+  console.log('Michigan State Roleplay Bot is ready!');
+  console.log('Session panels will automatically refresh every 30 seconds.');
+
+  try {
+    await registerCommands();
+  } catch (error) {
+    console.error('Command registration failed:', error);
+  }
+
+  setInterval(() => {
+    refreshAllSessionPanels().catch(error => {
+      console.error('Automatic session refresh error:', error);
+    });
+  }, SESSION_REFRESH_MS);
+});
+
+// ==========================================
+// ERROR HANDLING
+// ==========================================
+
+process.on('unhandledRejection', error => {
+  console.error('Unhandled rejection:', error);
+});
+
+process.on('uncaughtException', error => {
+  console.error('Uncaught exception:', error);
+});
+
+// ==========================================
+// LOGIN
+// ==========================================
+
+if (!E.DISCORD_TOKEN || !E.CLIENT_ID) {
+  console.error('Missing DISCORD_TOKEN or CLIENT_ID in environment variables.');
+  process.exit(1);
+}
+
+client.login(E.DISCORD_TOKEN);
