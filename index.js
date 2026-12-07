@@ -308,6 +308,7 @@ function sessionButtonRow() {
   );
 }
 
+
 async function buildSessionPanel() {
   let players = [];
   let queue = [];
@@ -325,36 +326,19 @@ async function buildSessionPanel() {
   const playerCount = players.length;
   const queueCount = queue.length;
 
-  const playerText = available
-    ? formatList(players, playerName, 20) === 'None'
-      ? 'No players online.'
-      : formatList(players, playerName, 20)
-    : 'Unable to retrieve player information.';
-
-  const queueText = available
-    ? formatList(queue, queueName, 15) === 'None'
-      ? 'No players in queue.'
-      : formatList(queue, queueName, 15)
-    : 'Unable to retrieve queue information.';
-
-  const updatedAt = Math.floor(Date.now() / 1000);
-
   const description = [
     '## Server Status',
-    `**Players:** ${available ? playerCount : 'Unavailable'}/${PLAYER_CAPACITY}`,
-    `**Queue:** ${available ? queueCount : 'Unavailable'}/${QUEUE_CAPACITY}`,
-    '',
-    '## In-Game Players',
-    '```text',
-    playerText,
+    '**Players In-Game**',
+    '```',
+    `${available ? playerCount : 'Unavailable'}/${PLAYER_CAPACITY}`,
     '```',
     '',
-    '## Server Queue',
-    '```text',
-    queueText,
+    '**Server Queue**',
+    '```',
+    `${available ? queueCount : 'Unavailable'}/${QUEUE_CAPACITY}`,
     '```',
     '',
-    `-# Last updated: <t:${updatedAt}:R>`,
+    `-# Last updated: <t:${Math.floor(Date.now() / 1000)}:R>`,
   ].join('\n');
 
   return createPanel(
@@ -364,6 +348,7 @@ async function buildSessionPanel() {
     [sessionButtonRow()]
   );
 }
+
 
 async function refreshSessionMessage(message) {
   const container = await buildSessionPanel();
