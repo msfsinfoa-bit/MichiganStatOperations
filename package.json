@@ -1,9 +1,16 @@
 {
+  "name": "michigan-state-roleplay-bot",
+  "version": "1.0.0",
+  "description": "Michigan State Roleplay Discord Bot",
+  "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "dependencies": {
-    "discord.js": "^14.28.1",
-    "dotenv": "^18.0.10"
+    "discord.js": "^14.22.1",
+    "dotenv": "^16.4.7"
   }
 }
