@@ -1,4 +1,3 @@
-
 require('dotenv').config();
 
 const http = require('node:http');
@@ -36,8 +35,17 @@ const client = new Client({
   partials: [Partials.Channel, Partials.Message],
 });
 
-const activeTickets = new Set();
 const sessionMessages = new Map();
+const SESSION_REFRESH_MS = 30_000;
+
+const PLAYER_CAPACITY = Number(E.PLAYER_CAPACITY) || 30;
+const QUEUE_CAPACITY = Number(E.QUEUE_CAPACITY) || 30;
+
+const PRIORITIES = [
+  'Bank Robbery',
+  'Jewelry Robbery',
+  'Hostage Scene',
+];
 
 const TICKET_TYPES = {
   management: {
@@ -57,17 +65,11 @@ const TICKET_TYPES = {
   },
 };
 
-const PRIORITIES = ['Bank Robbery', 'Jewelry Robbery', 'Hostage Scene'];
-
-const SESSION_REFRESH_MS = 30_000;
-const PLAYER_CAPACITY = 30;
-const QUEUE_CAPACITY = 30;
-
 // ==========================================
-// RENDER WEB SERVER
+// RAILWAY WEB SERVER
 // ==========================================
 
-const PORT = Number(process.env.PORT) || 10000;
+const PORT = Number(E.PORT) || 3000;
 
 const webServer = http.createServer((req, res) => {
   if (req.url === '/health') {
@@ -149,7 +151,9 @@ function createPanel(title, description, bannerUrl = '', extra = []) {
   }
 
   container.addTextDisplayComponents(
-    new TextDisplayBuilder().setContent(`# ${title}\n${description}`)
+    new TextDisplayBuilder().setContent(
+      `# ${title}\n${description}`
+    )
   );
 
   for (const component of extra) {
@@ -197,13 +201,53 @@ function safeText(value, maxLength = 1800) {
     .slice(0, maxLength);
 }
 
+function getDiscordErrorCode(error) {
+  return error?.code ?? error?.rawError?.code ?? error?.data?.code;
+}
+
+function ticketCreationError(error) {
+  const code = getDiscordErrorCode(error);
+
+  console.error('Ticket creation failed:', error);
+
+  if (String(code) === '60003') {
+    return (
+      '**Discord requires two-factor authentication for this action.**\n\n' +
+      'The bot cannot create the ticket until the Discord account that owns ' +
+      'the bot application satisfies the server 2FA requirement. ' +
+      'This is a Discord security restriction, not a dropdown setting.'
+    );
+  }
+
+  if (String(code) === '50013') {
+    return (
+      '**The bot is missing permissions to create this ticket.**\n\n' +
+      'Give the bot the Manage Channels permission and check its role and ' +
+      'channel permissions.'
+    );
+  }
+
+  if (String(code) === '50001') {
+    return (
+      '**The bot does not have access to a required resource.**\n\n' +
+      'Check its server and category permissions.'
+    );
+  }
+
+  return (
+    `Ticket creation failed.\n\n` +
+    `**Discord error code:** ${code ?? 'Unknown'}\n` +
+    'Check the Railway deployment logs for the full error.'
+  );
+}
+
 // ==========================================
 // ER:LC API
 // ==========================================
 
 async function getERLCData() {
   if (!E.ERLC_API_KEY) {
-    throw new Error('ERLC_API_KEY is missing from the environment.');
+    throw new Error('ERLC_API_KEY is missing from Railway variables.');
   }
 
   const response = await fetch(
@@ -233,44 +277,13 @@ function getQueue(data) {
   return Array.isArray(queue) ? queue : [];
 }
 
-function playerName(player) {
-  if (typeof player === 'string') return player;
-
-  return player.Player || player.Username || player.Name || 'Unknown';
-}
-
-function queueName(item) {
-  if (typeof item === 'string') return item;
-
-  return (
-    item.Username ||
-    item.Player ||
-    item.Name ||
-    item.UserId ||
-    'Unknown'
-  );
-}
-
-function formatList(items, formatter, max = 20) {
-  if (!items.length) return 'None';
-
-  const displayed = items.slice(0, max).map(formatter);
-  const remaining = items.length - displayed.length;
-
-  if (remaining > 0) {
-    displayed.push(`...and ${remaining} more`);
-  }
-
-  return displayed.join('\n');
-}
-
 // ==========================================
 // VERIFICATION PANEL
 // ==========================================
 
 async function sendVerificationPanel(channel) {
   if (!isValidUrl(E.MELONLY_VERIFY_URL)) {
-    throw new Error('MELONLY_VERIFY_URL is missing or invalid in the environment.');
+    throw new Error('MELONLY_VERIFY_URL is missing or invalid.');
   }
 
   const verifyButton = new ButtonBuilder()
@@ -322,19 +335,16 @@ async function buildSessionPanel() {
     console.error('ER:LC session information failed:', error.message);
   }
 
-  const playerCount = players.length;
-  const queueCount = queue.length;
-
   const description = [
     '## Server Status',
     '**Players In-Game**',
     '```',
-    `${available ? playerCount : 'Unavailable'}/${PLAYER_CAPACITY}`,
+    `${available ? players.length : 'Unavailable'}/${PLAYER_CAPACITY}`,
     '```',
     '',
     '**Server Queue**',
     '```',
-    `${available ? queueCount : 'Unavailable'}/${QUEUE_CAPACITY}`,
+    `${available ? queue.length : 'Unavailable'}/${QUEUE_CAPACITY}`,
     '```',
     '',
     `-# Last updated: <t:${Math.floor(Date.now() / 1000)}:R>`,
@@ -351,7 +361,7 @@ async function buildSessionPanel() {
 async function refreshSessionMessage(message) {
   const container = await buildSessionPanel();
 
-  await message.edit({
+  return message.edit({
     components: [container],
   });
 }
@@ -381,7 +391,11 @@ async function refreshAllSessionPanels() {
       const message = await channel.messages.fetch(messageId);
       await refreshSessionMessage(message);
     } catch (error) {
-      console.error(`Session panel ${messageId} refresh failed:`, error.message);
+      console.error(
+        `Session panel ${messageId} refresh failed:`,
+        error.message
+      );
+
       sessionMessages.delete(messageId);
     }
   }
@@ -434,21 +448,24 @@ async function sendTicketPanel(channel) {
   return channel.send(v2Options(container));
 }
 
+async function findExistingTicket(guild, userId) {
+  await guild.channels.fetch();
+
+  return guild.channels.cache.find(channel =>
+    channel.type === ChannelType.GuildText &&
+    channel.topic?.includes(`Ticket owner: ${userId}`)
+  );
+}
+
 async function createTicket(interaction, type) {
-  // Acknowledge the dropdown immediately. Discord interactions must be
-  // acknowledged within a few seconds or the menu appears to keep loading.
-  await interaction.deferReply({
-    flags: MessageFlags.Ephemeral | V2,
-  });
+  // Acknowledge the dropdown immediately to prevent interaction timeout.
+  if (!interaction.deferred && !interaction.replied) {
+    await interaction.deferReply({
+      flags: MessageFlags.Ephemeral | V2,
+    });
+  }
 
   const config = TICKET_TYPES[type];
-
-  if (!interaction.guild) {
-    return replyV2(
-      interaction,
-      errorMessage('Tickets can only be opened inside the server.')
-    );
-  }
 
   if (!config || !config.category) {
     return replyV2(
@@ -457,64 +474,61 @@ async function createTicket(interaction, type) {
     );
   }
 
-  const key = `${interaction.guild.id}-${interaction.user.id}`;
-
-  if (activeTickets.has(key)) {
-    return replyV2(
-      interaction,
-      errorMessage('You already have an open ticket.')
-    );
-  }
-
-  const existing = interaction.guild.channels.cache.find(
-    channel => channel.topic?.includes(`Ticket owner: ${interaction.user.id}`)
-  );
-
-  if (existing) {
-    activeTickets.add(key);
-
-    return replyV2(
-      interaction,
-      errorMessage(`You already have an open ticket: ${existing}`)
-    );
-  }
-
-  // Lock this member while the ticket is being created so two quick
-  // dropdown selections cannot create duplicate tickets.
-  activeTickets.add(key);
-
-  let ticketChannel = null;
-
   try {
+    const botMember = await interaction.guild.members.fetchMe();
+
+    if (!botMember.permissions.has(PermissionsBitField.Flags.ManageChannels)) {
+      return replyV2(
+        interaction,
+        errorMessage(
+          'The bot needs the **Manage Channels** permission to create tickets.'
+        )
+      );
+    }
+
+    const existing = await findExistingTicket(
+      interaction.guild,
+      interaction.user.id
+    );
+
+    if (existing) {
+      return replyV2(
+        interaction,
+        errorMessage(`You already have an open ticket: ${existing}`)
+      );
+    }
+
     const category = await interaction.guild.channels
       .fetch(config.category)
       .catch(() => null);
 
     if (!category || category.type !== ChannelType.GuildCategory) {
-      activeTickets.delete(key);
       return replyV2(
         interaction,
-        errorMessage('The configured ticket category does not exist. Please check its ID in the .env file.')
+        errorMessage(
+          'The configured ticket category does not exist or is not a category.'
+        )
       );
     }
 
-    const botMember = interaction.guild.members.me;
+    if (config.role) {
+      const role = await interaction.guild.roles
+        .fetch(config.role)
+        .catch(() => null);
 
-    if (
-      !botMember ||
-      !botMember.permissions.has(PermissionsBitField.Flags.ManageChannels)
-    ) {
-      activeTickets.delete(key);
-      return replyV2(
-        interaction,
-        errorMessage('The bot is missing the Manage Channels permission.')
-      );
+      if (!role) {
+        return replyV2(
+          interaction,
+          errorMessage('The staff role configured for this ticket does not exist.')
+        );
+      }
     }
 
     const safeName =
       interaction.user.username
         .toLowerCase()
         .replace(/[^a-z0-9-]/g, '-')
+        .replace(/-+/g, '-')
         .slice(0, 20) || 'member';
 
     const permissionOverwrites = [
@@ -531,23 +545,21 @@ async function createTicket(interaction, type) {
           PermissionsBitField.Flags.AttachFiles,
         ],
       },
+      {
+        id: botMember.id,
+        allow: [
+          PermissionsBitField.Flags.ViewChannel,
+          PermissionsBitField.Flags.SendMessages,
+          PermissionsBitField.Flags.ReadMessageHistory,
+          PermissionsBitField.Flags.ManageChannels,
+          PermissionsBitField.Flags.ManageMessages,
+        ],
+      },
     ];
 
     if (config.role) {
-      const staffRole = await interaction.guild.roles
-        .fetch(config.role)
-        .catch(() => null);
-
-      if (!staffRole) {
-        activeTickets.delete(key);
-        return replyV2(
-          interaction,
-          errorMessage('The staff role configured for this ticket type does not exist. Please check its ID in the .env file.')
-        );
-      }
-
       permissionOverwrites.push({
-        id: staffRole.id,
+        id: config.role,
         allow: [
           PermissionsBitField.Flags.ViewChannel,
           PermissionsBitField.Flags.SendMessages,
@@ -556,12 +568,12 @@ async function createTicket(interaction, type) {
       });
     }
 
-    ticketChannel = await interaction.guild.channels.create({
+    const channel = await interaction.guild.channels.create({
       name: `ticket-${safeName}`,
       type: ChannelType.GuildText,
       parent: category.id,
       permissionOverwrites,
-      topic: `Ticket owner: ${interaction.user.id}`,
+      topic: `Ticket owner: ${interaction.user.id} | Type: ${type}`,
       reason: `Ticket created by ${interaction.user.tag}`,
     });
 
@@ -586,7 +598,7 @@ async function createTicket(interaction, type) {
       [closeButton]
     );
 
-    await ticketChannel.send({
+    await channel.send({
       ...v2Options(container),
       allowedMentions: {
         parse: [],
@@ -597,18 +609,13 @@ async function createTicket(interaction, type) {
 
     return replyV2(
       interaction,
-      successMessage(`Your ticket has been created: ${ticketChannel}`)
+      successMessage(`Your ticket has been created: ${channel}`)
     );
   } catch (error) {
-    activeTickets.delete(key);
-
-    if (ticketChannel) {
-      await ticketChannel
-        .delete('Ticket setup failed')
-        .catch(() => {});
-    }
-
-    throw error;
+    return replyV2(
+      interaction,
+      errorMessage(ticketCreationError(error))
+    );
   }
 }
 
@@ -646,6 +653,109 @@ async function sendPriorityPanel(channel) {
   );
 
   return channel.send(v2Options(container));
+}
+
+async function submitPriorityRequest(interaction) {
+  await interaction.deferReply({
+    flags: MessageFlags.Ephemeral | V2,
+  });
+
+  const priority = interaction.values[0];
+
+  if (!E.PRIORITY_REQUEST_CHANNEL_ID) {
+    return replyV2(
+      interaction,
+      errorMessage('PRIORITY_REQUEST_CHANNEL_ID is missing from the variables.')
+    );
+  }
+
+  const channel = await interaction.guild.channels
+    .fetch(E.PRIORITY_REQUEST_CHANNEL_ID)
+    .catch(() => null);
+
+  if (!channel || !channel.isTextBased() || !channel.send) {
+    return replyV2(
+      interaction,
+      errorMessage('The priority request channel is missing or invalid.')
+    );
+  }
+
+  const buttons = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`priority_approve_${interaction.user.id}`)
+      .setLabel('Approve')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`priority_deny_${interaction.user.id}`)
+      .setLabel('Deny')
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  const container = createPanel(
+    'New Priority Request',
+    `**Requested by:** ${interaction.user}\n` +
+      `**Priority:** ${priority}\n` +
+      '**Status:** Pending',
+    banner('PRIORITY_BANNER'),
+    [buttons]
+  );
+
+  await channel.send({
+    ...v2Options(container),
+    allowedMentions: { parse: [] },
+  });
+
+  return replyV2(
+    interaction,
+    successMessage('Your priority request has been submitted.')
+  );
+}
+
+async function handlePriorityDecision(interaction) {
+  if (!isStaff(interaction.member)) {
+    return replyV2(
+      interaction,
+      errorMessage('You do not have permission to manage priority requests.')
+    );
+  }
+
+  const approved = interaction.customId.startsWith('priority_approve_');
+  const prefix = approved ? 'priority_approve_' : 'priority_deny_';
+  const userId = interaction.customId.slice(prefix.length);
+
+  await interaction.deferUpdate();
+
+  const requestUser = await client.users.fetch(userId).catch(() => null);
+
+  if (requestUser) {
+    const dmContainer = createPanel(
+      `Priority ${approved ? 'Approved' : 'Denied'}`,
+      `Your priority request has been **${approved ? 'approved' : 'denied'}** by ${interaction.user}.`,
+      banner('PRIORITY_BANNER')
+    );
+
+    await requestUser.send(v2Options(dmContainer)).catch(() => null);
+  }
+
+  const disabledRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('priority_completed')
+      .setLabel(approved ? 'Approved' : 'Denied')
+      .setStyle(approved ? ButtonStyle.Success : ButtonStyle.Danger)
+      .setDisabled(true)
+  );
+
+  const updatedContainer = createPanel(
+    'Priority Request',
+    `**Status:** ${approved ? 'Approved' : 'Denied'}\n` +
+      `**Handled by:** ${interaction.user}`,
+    banner('PRIORITY_BANNER'),
+    [disabledRow]
+  );
+
+  return interaction.editReply({
+    components: [updatedContainer],
+  });
 }
 
 // ==========================================
@@ -816,6 +926,10 @@ const commands = [
 // ==========================================
 
 async function registerCommands() {
+  if (!E.DISCORD_TOKEN || !E.CLIENT_ID) {
+    throw new Error('DISCORD_TOKEN or CLIENT_ID is missing.');
+  }
+
   const rest = new REST({ version: '10' }).setToken(E.DISCORD_TOKEN);
 
   const route = E.GUILD_ID
@@ -923,10 +1037,6 @@ client.on('interactionCreate', async interaction => {
           );
         }
 
-        if (ownerId) {
-          activeTickets.delete(`${interaction.guild.id}-${ownerId}`);
-        }
-
         await replyV2(
           interaction,
           successMessage('This ticket will be deleted in 5 seconds.')
@@ -943,104 +1053,18 @@ client.on('interactionCreate', async interaction => {
         interaction.customId.startsWith('priority_approve_') ||
         interaction.customId.startsWith('priority_deny_')
       ) {
-        if (!isStaff(interaction.member)) {
-          return replyV2(
-            interaction,
-            errorMessage('You do not have permission to manage priority requests.')
-          );
-        }
-
-        const approved = interaction.customId.startsWith('priority_approve_');
-        const prefix = approved
-          ? 'priority_approve_'
-          : 'priority_deny_';
-
-        const userId = interaction.customId.slice(prefix.length);
-        const requestUser = await client.users.fetch(userId).catch(() => null);
-
-        if (requestUser) {
-          const dmContainer = createPanel(
-            `Priority ${approved ? 'Approved' : 'Denied'}`,
-            `Your priority request has been **${approved ? 'approved' : 'denied'}** by ${interaction.user}.`,
-            banner('PRIORITY_BANNER')
-          );
-
-          await requestUser.send(v2Options(dmContainer)).catch(() => {});
-        }
-
-        const disabledRow = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId('priority_completed')
-            .setLabel(approved ? 'Approved' : 'Denied')
-            .setStyle(approved ? ButtonStyle.Success : ButtonStyle.Danger)
-            .setDisabled(true)
-        );
-
-        const updatedContainer = createPanel(
-          'Priority Request',
-          `**Status:** ${approved ? 'Approved' : 'Denied'}\n**Handled by:** ${interaction.user}`,
-          banner('PRIORITY_BANNER'),
-          [disabledRow]
-        );
-
-        await interaction.update({
-          components: [updatedContainer],
-        });
-
-        return;
+        return handlePriorityDecision(interaction);
       }
     }
 
     // SELECT MENUS
     if (interaction.isStringSelectMenu()) {
       if (interaction.customId === 'ticket_create') {
-        await createTicket(interaction, interaction.values[0]);
-        return;
+        return createTicket(interaction, interaction.values[0]);
       }
 
       if (interaction.customId === 'priority_request') {
-        const priority = interaction.values[0];
-
-        const channel = await interaction.guild.channels
-          .fetch(E.PRIORITY_REQUEST_CHANNEL_ID)
-          .catch(() => null);
-
-        if (!channel || !channel.isTextBased()) {
-          return replyV2(
-            interaction,
-            errorMessage('Priority request channel is not configured.')
-          );
-        }
-
-        const buttons = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId(`priority_approve_${interaction.user.id}`)
-            .setLabel('Approve')
-            .setStyle(ButtonStyle.Success),
-          new ButtonBuilder()
-            .setCustomId(`priority_deny_${interaction.user.id}`)
-            .setLabel('Deny')
-            .setStyle(ButtonStyle.Danger)
-        );
-
-        const container = createPanel(
-          'New Priority Request',
-          `**Requested by:** ${interaction.user}\n**Priority:** ${priority}\n**Status:** Pending`,
-          banner('PRIORITY_BANNER'),
-          [buttons]
-        );
-
-        await channel.send({
-          ...v2Options(container),
-          allowedMentions: { parse: [] },
-        });
-
-        await replyV2(
-          interaction,
-          successMessage('Your priority request has been submitted.')
-        );
-
-        return;
+        return submitPriorityRequest(interaction);
       }
     }
 
@@ -1079,6 +1103,7 @@ client.on('interactionCreate', async interaction => {
     if (command === 'kick') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason');
+
       const member = await interaction.guild.members
         .fetch(user.id)
         .catch(() => null);
@@ -1101,6 +1126,7 @@ client.on('interactionCreate', async interaction => {
     if (command === 'ban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason');
+
       const member = await interaction.guild.members
         .fetch(user.id)
         .catch(() => null);
@@ -1124,6 +1150,7 @@ client.on('interactionCreate', async interaction => {
       const user = interaction.options.getUser('user');
       const minutes = interaction.options.getInteger('minutes');
       const reason = interaction.options.getString('reason');
+
       const member = await interaction.guild.members
         .fetch(user.id)
         .catch(() => null);
@@ -1140,7 +1167,8 @@ client.on('interactionCreate', async interaction => {
       return replyV2(
         interaction,
         successMessage(
-          `**${user.tag}** was timed out for **${minutes} minutes**.\n**Reason:** ${reason}`
+          `**${user.tag}** was timed out for **${minutes} minutes**.\n` +
+          `**Reason:** ${reason}`
         )
       );
     }
@@ -1151,7 +1179,9 @@ client.on('interactionCreate', async interaction => {
 
       const container = createPanel(
         'Warning Issued',
-        `**User:** ${user}\n**Reason:** ${reason}\n**Issued by:** ${interaction.user}`,
+        `**User:** ${user}\n` +
+          `**Reason:** ${safeText(reason)}\n` +
+          `**Issued by:** ${interaction.user}`,
         banner('STAFF_BANNER')
       );
 
@@ -1160,7 +1190,8 @@ client.on('interactionCreate', async interaction => {
       return replyV2(
         interaction,
         successMessage(
-          `Warning issued to ${user}.\nMember DM: ${dm ? 'Delivered' : 'Could not deliver'}`
+          `Warning issued to ${user}.\n` +
+          `Member DM: ${dm ? 'Delivered' : 'Could not deliver'}`
         )
       );
     }
@@ -1182,6 +1213,7 @@ client.on('interactionCreate', async interaction => {
 
     if (command === 'userinfo') {
       const user = interaction.options.getUser('user') || interaction.user;
+
       const member = await interaction.guild.members
         .fetch(user.id)
         .catch(() => null);
@@ -1244,7 +1276,8 @@ client.on('interactionCreate', async interaction => {
         interaction,
         createPanel(
           'Magic 8 Ball',
-          `**Question:** ${interaction.options.getString('question')}\n\n**Answer:** ${answer}`
+          `**Question:** ${safeText(interaction.options.getString('question'))}\n\n` +
+            `**Answer:** ${answer}`
         )
       );
     }
@@ -1279,10 +1312,10 @@ client.on('interactionCreate', async interaction => {
         [
           '## Promotion Information',
           `**User:** ${user}`,
-          `**New Rank:** ${rank}`,
+          `**New Rank:** ${safeText(rank)}`,
           '',
           '## Reason',
-          reason,
+          safeText(reason),
           '',
           `**Promoted by:** ${interaction.user}`,
           `**Date:** <t:${Math.floor(Date.now() / 1000)}:F>`,
@@ -1293,7 +1326,7 @@ client.on('interactionCreate', async interaction => {
         .fetch(E.PROMOTION_CHANNEL_ID)
         .catch(() => null);
 
-      if (!channel || !channel.isTextBased()) {
+      if (!channel || !channel.isTextBased() || !channel.send) {
         return replyV2(
           interaction,
           errorMessage('Promotion channel is not configured.')
@@ -1336,7 +1369,7 @@ client.on('interactionCreate', async interaction => {
         .fetch(E.INFRACTION_CHANNEL_ID)
         .catch(() => null);
 
-      if (!channel || !channel.isTextBased()) {
+      if (!channel || !channel.isTextBased() || !channel.send) {
         return replyV2(
           interaction,
           errorMessage('Infraction channel is not configured.')
@@ -1357,11 +1390,20 @@ client.on('interactionCreate', async interaction => {
   } catch (error) {
     console.error('Interaction error:', error);
 
-    const errorContainer = errorMessage(
-      'Something went wrong while processing this request. Please contact an administrator.'
-    );
+    const code = getDiscordErrorCode(error);
 
-    await replyV2(interaction, errorContainer).catch(() => {});
+    const message = String(code) === '60003'
+      ? ticketCreationError(error)
+      : `Something went wrong while processing this request.\n\n` +
+        `**Error code:** ${code ?? 'Unknown'}\n` +
+        'Please check the Railway logs.';
+
+    await replyV2(
+      interaction,
+      errorMessage(message)
+    ).catch(replyError => {
+      console.error('Could not send interaction error response:', replyError);
+    });
   }
 });
 
@@ -1426,4 +1468,7 @@ if (!E.DISCORD_TOKEN || !E.CLIENT_ID) {
   process.exit(1);
 }
 
-client.login(E.DISCORD_TOKEN);
+client.login(E.DISCORD_TOKEN).catch(error => {
+  console.error('Discord login failed:', error);
+  process.exit(1);
+});
