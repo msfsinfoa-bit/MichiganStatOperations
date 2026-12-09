@@ -36,7 +36,7 @@ const client = new Client({
 });
 
 const sessionMessages = new Map();
-const SESSION_REFRESH_MS = 30_000;
+const SESSION_REFRESH_MS = 30000;
 
 const PLAYER_CAPACITY = Number(E.PLAYER_CAPACITY) || 30;
 const QUEUE_CAPACITY = Number(E.QUEUE_CAPACITY) || 30;
@@ -49,19 +49,22 @@ const PRIORITIES = [
 
 const TICKET_TYPES = {
   management: {
-    name: 'Management Ticket',
+    name: 'Management Support',
     category: E.MANAGEMENT_CATEGORY_ID,
     role: E.MANAGEMENT_ROLE_ID,
+    description: 'Contact the management team.',
   },
   report: {
-    name: 'Report Ticket',
+    name: 'Member Reports',
     category: E.REPORT_CATEGORY_ID,
     role: E.REPORT_ROLE_ID,
+    description: 'Report a member or an incident.',
   },
   general: {
     name: 'General Support',
     category: E.GENERAL_CATEGORY_ID,
     role: E.GENERAL_SUPPORT_ROLE_ID,
+    description: 'Get general assistance.',
   },
 };
 
@@ -111,8 +114,8 @@ function isValidUrl(value) {
   }
 }
 
-function banner(environmentVariable) {
-  const value = E[environmentVariable];
+function banner(variable) {
+  const value = E[variable];
   return isValidUrl(value) ? value : '';
 }
 
@@ -124,8 +127,6 @@ function v2Options(container, ephemeral = false) {
 }
 
 async function replyV2(interaction, container, ephemeral = true) {
-  const options = v2Options(container, ephemeral);
-
   if (interaction.deferred) {
     return interaction.editReply({
       components: [container],
@@ -133,10 +134,10 @@ async function replyV2(interaction, container, ephemeral = true) {
   }
 
   if (interaction.replied) {
-    return interaction.followUp(options);
+    return interaction.followUp(v2Options(container, ephemeral));
   }
 
-  return interaction.reply(options);
+  return interaction.reply(v2Options(container, ephemeral));
 }
 
 function createPanel(title, description, bannerUrl = '', extra = []) {
@@ -222,8 +223,7 @@ function ticketCreationError(error) {
   if (String(code) === '50013') {
     return (
       '**The bot is missing permissions to create this ticket.**\n\n' +
-      'Give the bot the Manage Channels permission and check its role and ' +
-      'channel permissions.'
+      'Give the bot Manage Channels permission and check its role and channel permissions.'
     );
   }
 
@@ -402,28 +402,30 @@ async function refreshAllSessionPanels() {
 }
 
 // ==========================================
-// TICKET PANEL
+// TICKET SYSTEM
 // ==========================================
 
 function ticketMenu() {
   const menu = new StringSelectMenuBuilder()
     .setCustomId('ticket_create')
-    .setPlaceholder('Select a ticket category')
+    .setPlaceholder('Choose a support department')
+    .setMinValues(1)
+    .setMaxValues(1)
     .addOptions(
       {
-        label: 'Management Ticket',
+        label: 'Management Support',
         value: 'management',
         description: 'Contact the management team.',
       },
       {
-        label: 'Report Ticket',
+        label: 'Member Reports',
         value: 'report',
-        description: 'Report a member or incident.',
+        description: 'Report a member or an incident.',
       },
       {
         label: 'General Support',
         value: 'general',
-        description: 'Get general assistance.',
+        description: 'Get help with general questions.',
       }
     );
 
@@ -432,15 +434,15 @@ function ticketMenu() {
 
 async function sendTicketPanel(channel) {
   const container = createPanel(
-    'Michigan State Roleplay | Support',
-    '## Need assistance?\n' +
-      'Welcome to our support centre!\n\n' +
-      'Select the appropriate ticket category below. ' +
-      'Our team will assist you as soon as possible.\n\n' +
-      '**Available departments:**\n' +
-      '- Management Support\n' +
-      '- Member Reports\n' +
-      '- General Support',
+    'Michigan State Roleplay | Support Centre',
+    '## How can we help you?\n' +
+      'Welcome to the official support centre.\n\n' +
+      'Please select the department that best matches your request using the dropdown menu below.\n\n' +
+      '**Available Departments**\n' +
+      '- Management Support — Contact the management team.\n' +
+      '- Member Reports — Report a member or incident.\n' +
+      '- General Support — Get help with general questions.\n\n' +
+      '-# Please only open a ticket when you need assistance. Our team will respond as soon as possible.',
     banner('TICKET_BANNER'),
     [ticketMenu()]
   );
@@ -457,8 +459,20 @@ async function findExistingTicket(guild, userId) {
   );
 }
 
+function ticketCloseButtons() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('ticket_close_confirm')
+      .setLabel('Confirm Close')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('ticket_close_cancel')
+      .setLabel('Cancel')
+      .setStyle(ButtonStyle.Secondary)
+  );
+}
+
 async function createTicket(interaction, type) {
-  // Acknowledge the dropdown immediately to prevent interaction timeout.
   if (!interaction.deferred && !interaction.replied) {
     await interaction.deferReply({
       flags: MessageFlags.Ephemeral | V2,
@@ -589,11 +603,12 @@ async function createTicket(interaction, type) {
       : '';
 
     const container = createPanel(
-      config.name,
+      `Support | ${config.name}`,
       `${mentionText}Welcome ${interaction.user}!\n\n` +
         'Your ticket has been created successfully.\n' +
         'Please explain your request and a member of our team will assist you.\n\n' +
-        `**Opened by:** ${interaction.user.tag}`,
+        `**Department:** ${config.name}\n` +
+        `**Opened by:** ${safeText(interaction.user.tag)}`,
       banner('TICKET_BANNER'),
       [closeButton]
     );
@@ -617,6 +632,57 @@ async function createTicket(interaction, type) {
       errorMessage(ticketCreationError(error))
     );
   }
+}
+
+async function handleTicketClose(interaction) {
+  const ownerId = interaction.channel.topic
+    ?.match(/Ticket owner: (\d+)/)?.[1];
+
+  if (
+    interaction.user.id !== ownerId &&
+    !isStaff(interaction.member)
+  ) {
+    return replyV2(
+      interaction,
+      errorMessage('You cannot close this ticket.')
+    );
+  }
+
+  const container = createPanel(
+    'Close Ticket?',
+    'Are you sure you want to close this ticket?\n\n' +
+      'Confirming will permanently delete this ticket channel.',
+    banner('TICKET_BANNER'),
+    [ticketCloseButtons()]
+  );
+
+  return replyV2(interaction, container);
+}
+
+async function confirmTicketClose(interaction) {
+  const ownerId = interaction.channel.topic
+    ?.match(/Ticket owner: (\d+)/)?.[1];
+
+  if (
+    interaction.user.id !== ownerId &&
+    !isStaff(interaction.member)
+  ) {
+    return replyV2(
+      interaction,
+      errorMessage('You cannot close this ticket.')
+    );
+  }
+
+  await replyV2(
+    interaction,
+    successMessage('This ticket will be deleted in 5 seconds.')
+  );
+
+  const channel = interaction.channel;
+
+  setTimeout(() => {
+    channel.delete('Ticket closed by user or staff member').catch(console.error);
+  }, 5000);
 }
 
 // ==========================================
@@ -1024,29 +1090,18 @@ client.on('interactionCreate', async interaction => {
       }
 
       if (interaction.customId === 'ticket_close') {
-        const ownerId = interaction.channel.topic
-          ?.match(/Ticket owner: (\d+)/)?.[1];
+        return handleTicketClose(interaction);
+      }
 
-        if (
-          interaction.user.id !== ownerId &&
-          !isStaff(interaction.member)
-        ) {
-          return replyV2(
-            interaction,
-            errorMessage('You cannot close this ticket.')
-          );
-        }
-
-        await replyV2(
+      if (interaction.customId === 'ticket_close_cancel') {
+        return replyV2(
           interaction,
-          successMessage('This ticket will be deleted in 5 seconds.')
+          successMessage('Ticket closure cancelled.')
         );
+      }
 
-        setTimeout(() => {
-          interaction.channel.delete().catch(console.error);
-        }, 5000);
-
-        return;
+      if (interaction.customId === 'ticket_close_confirm') {
+        return confirmTicketClose(interaction);
       }
 
       if (
