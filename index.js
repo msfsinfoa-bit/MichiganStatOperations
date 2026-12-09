@@ -308,7 +308,6 @@ function sessionButtonRow() {
   );
 }
 
-
 async function buildSessionPanel() {
   let players = [];
   let queue = [];
@@ -348,7 +347,6 @@ async function buildSessionPanel() {
     [sessionButtonRow()]
   );
 }
-
 
 async function refreshSessionMessage(message) {
   const container = await buildSessionPanel();
@@ -437,7 +435,20 @@ async function sendTicketPanel(channel) {
 }
 
 async function createTicket(interaction, type) {
+  // Acknowledge the dropdown immediately. Discord interactions must be
+  // acknowledged within a few seconds or the menu appears to keep loading.
+  await interaction.deferReply({
+    flags: MessageFlags.Ephemeral | V2,
+  });
+
   const config = TICKET_TYPES[type];
+
+  if (!interaction.guild) {
+    return replyV2(
+      interaction,
+      errorMessage('Tickets can only be opened inside the server.')
+    );
+  }
 
   if (!config || !config.category) {
     return replyV2(
@@ -449,7 +460,10 @@ async function createTicket(interaction, type) {
   const key = `${interaction.guild.id}-${interaction.user.id}`;
 
   if (activeTickets.has(key)) {
-    return replyV2(interaction, errorMessage('You already have an open ticket.'));
+    return replyV2(
+      interaction,
+      errorMessage('You already have an open ticket.')
+    );
   }
 
   const existing = interaction.guild.channels.cache.find(
@@ -465,97 +479,137 @@ async function createTicket(interaction, type) {
     );
   }
 
-  const category = await interaction.guild.channels
-    .fetch(config.category)
-    .catch(() => null);
-
-  if (!category || category.type !== ChannelType.GuildCategory) {
-    return replyV2(
-      interaction,
-      errorMessage('The configured ticket category does not exist.')
-    );
-  }
-
-  await interaction.deferReply({
-    flags: MessageFlags.Ephemeral | V2,
-  });
-
-  const safeName =
-    interaction.user.username
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, '-')
-      .slice(0, 20) || 'member';
-
-  const permissionOverwrites = [
-    {
-      id: interaction.guild.id,
-      deny: [PermissionsBitField.Flags.ViewChannel],
-    },
-    {
-      id: interaction.user.id,
-      allow: [
-        PermissionsBitField.Flags.ViewChannel,
-        PermissionsBitField.Flags.SendMessages,
-        PermissionsBitField.Flags.ReadMessageHistory,
-        PermissionsBitField.Flags.AttachFiles,
-      ],
-    },
-  ];
-
-  if (config.role) {
-    permissionOverwrites.push({
-      id: config.role,
-      allow: [
-        PermissionsBitField.Flags.ViewChannel,
-        PermissionsBitField.Flags.SendMessages,
-        PermissionsBitField.Flags.ReadMessageHistory,
-      ],
-    });
-  }
-
-  const channel = await interaction.guild.channels.create({
-    name: `ticket-${safeName}`,
-    type: ChannelType.GuildText,
-    parent: category.id,
-    permissionOverwrites,
-    topic: `Ticket owner: ${interaction.user.id}`,
-    reason: `Ticket created by ${interaction.user.tag}`,
-  });
-
+  // Lock this member while the ticket is being created so two quick
+  // dropdown selections cannot create duplicate tickets.
   activeTickets.add(key);
 
-  const closeButton = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('ticket_close')
-      .setLabel('Close Ticket')
-      .setStyle(ButtonStyle.Danger)
-  );
+  let ticketChannel = null;
 
-  const mentionText = config.role ? `${roleMention(config.role)}\n\n` : '';
+  try {
+    const category = await interaction.guild.channels
+      .fetch(config.category)
+      .catch(() => null);
 
-  const container = createPanel(
-    config.name,
-    `${mentionText}Welcome ${interaction.user}!\n\n` +
-      'Your ticket has been created successfully.\n' +
-      'Please explain your request and a member of our team will assist you.\n\n' +
-      `**Opened by:** ${interaction.user.tag}`,
-    banner('TICKET_BANNER'),
-    [closeButton]
-  );
+    if (!category || category.type !== ChannelType.GuildCategory) {
+      activeTickets.delete(key);
+      return replyV2(
+        interaction,
+        errorMessage('The configured ticket category does not exist. Please check its ID in the .env file.')
+      );
+    }
 
-  await channel.send({
-    ...v2Options(container),
-    allowedMentions: {
-      parse: [],
-      roles: config.role ? [config.role] : [],
-      users: [interaction.user.id],
-    },
-  });
+    const botMember = interaction.guild.members.me;
 
-  await replyV2(
-    interaction,
-    successMessage(`Your ticket has been created: ${channel}`)
-  );
+    if (
+      !botMember ||
+      !botMember.permissions.has(PermissionsBitField.Flags.ManageChannels)
+    ) {
+      activeTickets.delete(key);
+      return replyV2(
+        interaction,
+        errorMessage('The bot is missing the Manage Channels permission.')
+      );
+    }
+
+    const safeName =
+      interaction.user.username
+        .toLowerCase()
+        .replace(/[^a-z0-9-]/g, '-')
+        .slice(0, 20) || 'member';
+
+    const permissionOverwrites = [
+      {
+        id: interaction.guild.id,
+        deny: [PermissionsBitField.Flags.ViewChannel],
+      },
+      {
+        id: interaction.user.id,
+        allow: [
+          PermissionsBitField.Flags.ViewChannel,
+          PermissionsBitField.Flags.SendMessages,
+          PermissionsBitField.Flags.ReadMessageHistory,
+          PermissionsBitField.Flags.AttachFiles,
+        ],
+      },
+    ];
+
+    if (config.role) {
+      const staffRole = await interaction.guild.roles
+        .fetch(config.role)
+        .catch(() => null);
+
+      if (!staffRole) {
+        activeTickets.delete(key);
+        return replyV2(
+          interaction,
+          errorMessage('The staff role configured for this ticket type does not exist. Please check its ID in the .env file.')
+        );
+      }
+
+      permissionOverwrites.push({
+        id: staffRole.id,
+        allow: [
+          PermissionsBitField.Flags.ViewChannel,
+          PermissionsBitField.Flags.SendMessages,
+          PermissionsBitField.Flags.ReadMessageHistory,
+        ],
+      });
+    }
+
+    ticketChannel = await interaction.guild.channels.create({
+      name: `ticket-${safeName}`,
+      type: ChannelType.GuildText,
+      parent: category.id,
+      permissionOverwrites,
+      topic: `Ticket owner: ${interaction.user.id}`,
+      reason: `Ticket created by ${interaction.user.tag}`,
+    });
+
+    const closeButton = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('ticket_close')
+        .setLabel('Close Ticket')
+        .setStyle(ButtonStyle.Danger)
+    );
+
+    const mentionText = config.role
+      ? `${roleMention(config.role)}\n\n`
+      : '';
+
+    const container = createPanel(
+      config.name,
+      `${mentionText}Welcome ${interaction.user}!\n\n` +
+        'Your ticket has been created successfully.\n' +
+        'Please explain your request and a member of our team will assist you.\n\n' +
+        `**Opened by:** ${interaction.user.tag}`,
+      banner('TICKET_BANNER'),
+      [closeButton]
+    );
+
+    await ticketChannel.send({
+      ...v2Options(container),
+      allowedMentions: {
+        parse: [],
+        roles: config.role ? [config.role] : [],
+        users: [interaction.user.id],
+      },
+    });
+
+    return replyV2(
+      interaction,
+      successMessage(`Your ticket has been created: ${ticketChannel}`)
+    );
+  } catch (error) {
+    activeTickets.delete(key);
+
+    if (ticketChannel) {
+      await ticketChannel
+        .delete('Ticket setup failed')
+        .catch(() => {});
+    }
+
+    throw error;
+  }
 }
 
 // ==========================================
