@@ -1,7 +1,7 @@
+
 require('dotenv').config();
 
 const http = require('node:http');
-
 const {
   Client,
   GatewayIntentBits,
@@ -19,6 +19,7 @@ const {
   SlashCommandBuilder,
   REST,
   Routes,
+  AttachmentBuilder,
 } = require('discord.js');
 
 const E = process.env;
@@ -36,7 +37,9 @@ const client = new Client({
 });
 
 const sessionMessages = new Map();
+const sessionVotes = new Map();
 const SESSION_REFRESH_MS = 30000;
+const REQUIRED_SESSION_VOTES = 4;
 
 const PLAYER_CAPACITY = Number(E.PLAYER_CAPACITY) || 30;
 const QUEUE_CAPACITY = Number(E.QUEUE_CAPACITY) || 30;
@@ -49,22 +52,19 @@ const PRIORITIES = [
 
 const TICKET_TYPES = {
   management: {
-    name: 'Management Support',
+    name: 'Management Ticket',
     category: E.MANAGEMENT_CATEGORY_ID,
     role: E.MANAGEMENT_ROLE_ID,
-    description: 'Contact the management team.',
   },
   report: {
-    name: 'Member Reports',
+    name: 'Report Ticket',
     category: E.REPORT_CATEGORY_ID,
     role: E.REPORT_ROLE_ID,
-    description: 'Report a member or an incident.',
   },
   general: {
     name: 'General Support',
     category: E.GENERAL_CATEGORY_ID,
     role: E.GENERAL_SUPPORT_ROLE_ID,
-    description: 'Get general assistance.',
   },
 };
 
@@ -114,8 +114,8 @@ function isValidUrl(value) {
   }
 }
 
-function banner(variable) {
-  const value = E[variable];
+function banner(environmentVariable) {
+  const value = E[environmentVariable];
   return isValidUrl(value) ? value : '';
 }
 
@@ -127,6 +127,8 @@ function v2Options(container, ephemeral = false) {
 }
 
 async function replyV2(interaction, container, ephemeral = true) {
+  const options = v2Options(container, ephemeral);
+
   if (interaction.deferred) {
     return interaction.editReply({
       components: [container],
@@ -134,13 +136,13 @@ async function replyV2(interaction, container, ephemeral = true) {
   }
 
   if (interaction.replied) {
-    return interaction.followUp(v2Options(container, ephemeral));
+    return interaction.followUp(options);
   }
 
-  return interaction.reply(v2Options(container, ephemeral));
+  return interaction.reply(options);
 }
 
-function createPanel(title, description, bannerUrl = '', extra = []) {
+function createPanel(title, description, bannerUrl = '', extra = [], includeFooter = true) {
   const container = new ContainerBuilder();
 
   if (isValidUrl(bannerUrl)) {
@@ -152,9 +154,7 @@ function createPanel(title, description, bannerUrl = '', extra = []) {
   }
 
   container.addTextDisplayComponents(
-    new TextDisplayBuilder().setContent(
-      `# ${title}\n${description}`
-    )
+    new TextDisplayBuilder().setContent(`# ${title}\n${description}`)
   );
 
   for (const component of extra) {
@@ -163,7 +163,7 @@ function createPanel(title, description, bannerUrl = '', extra = []) {
     }
   }
 
-  if (isValidUrl(E.FOOTER_IMAGE)) {
+  if (includeFooter && isValidUrl(E.FOOTER_IMAGE)) {
     container.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems({
         media: { url: E.FOOTER_IMAGE },
@@ -189,6 +189,24 @@ function isStaff(member) {
     member.permissions?.has(PermissionsBitField.Flags.Administrator) ||
     member.permissions?.has(PermissionsBitField.Flags.ManageGuild)
   );
+}
+
+function isTicketStaff(member, channel) {
+  if (isStaff(member)) return true;
+  if (!member) return false;
+
+  const roleIds = Object.values(TICKET_TYPES)
+    .map(type => type.role)
+    .filter(Boolean);
+
+  const ticketType = channel?.topic?.match(/Type: ([a-z]+)/)?.[1];
+  const specificRole = TICKET_TYPES[ticketType]?.role;
+
+  if (specificRole && member.roles.cache.has(specificRole)) {
+    return true;
+  }
+
+  return roleIds.some(roleId => member.roles.cache.has(roleId));
 }
 
 function roleMention(roleId) {
@@ -223,7 +241,8 @@ function ticketCreationError(error) {
   if (String(code) === '50013') {
     return (
       '**The bot is missing permissions to create this ticket.**\n\n' +
-      'Give the bot Manage Channels permission and check its role and channel permissions.'
+      'Give the bot the Manage Channels permission and check its role and ' +
+      'channel permissions.'
     );
   }
 
@@ -308,7 +327,7 @@ async function sendVerificationPanel(channel) {
 }
 
 // ==========================================
-// SESSION PANEL
+// SESSION PANEL - ER:LC PLAYER INFORMATION
 // ==========================================
 
 function sessionButtonRow() {
@@ -316,7 +335,6 @@ function sessionButtonRow() {
     new ButtonBuilder()
       .setCustomId('session_refresh')
       .setLabel('Refresh')
-      .setEmoji(E.REFRESH_EMOJI || '🔄')
       .setStyle(ButtonStyle.Secondary)
   );
 }
@@ -402,30 +420,189 @@ async function refreshAllSessionPanels() {
 }
 
 // ==========================================
-// TICKET SYSTEM
+// SESSION VOTING SYSTEM
+// ==========================================
+
+function sessionVoteRow(disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('session_vote')
+      .setLabel('Vote to Start')
+      .setStyle(ButtonStyle.Success)
+      .setDisabled(disabled)
+  );
+}
+
+function buildSessionVotePanel(votes, status) {
+  const approved = status === 'active';
+
+  let description;
+
+  if (approved) {
+    description =
+      '## Session Approved\n' +
+      'The required votes have been reached. The session is now active.\n\n' +
+      `**Votes:** ${votes}/${REQUIRED_SESSION_VOTES}\n` +
+      '**Status:** Started';
+  } else {
+    description =
+      '## Session Vote\n' +
+      'A session has been proposed for Michigan State Roleplay.\n\n' +
+      'Vote below if you would like to participate.\n\n' +
+      `**Votes:** ${votes}/${REQUIRED_SESSION_VOTES}\n` +
+      '**Status:** Awaiting votes\n\n' +
+      `-# ${REQUIRED_SESSION_VOTES} unique votes are required to start the session.`;
+  }
+
+  return createPanel(
+    'Michigan State Roleplay | Session',
+    description,
+    banner('SESSION_BANNER'),
+    [sessionVoteRow(approved)],
+    false
+  );
+}
+
+async function sendSessionVote(channel) {
+  const guildId = channel.guild.id;
+  const current = sessionVotes.get(guildId);
+
+  if (current && (current.status === 'pending' || current.status === 'active')) {
+    return {
+      error: 'There is already a pending or active session.',
+    };
+  }
+
+  const session = {
+    status: 'pending',
+    votes: new Set(),
+    channelId: channel.id,
+    messageId: null,
+  };
+
+  const container = buildSessionVotePanel(0, 'pending');
+  const message = await channel.send(v2Options(container));
+
+  session.messageId = message.id;
+  sessionVotes.set(guildId, session);
+
+  return { session, message };
+}
+
+async function updateSessionVoteMessage(guildId) {
+  const session = sessionVotes.get(guildId);
+  if (!session) return;
+
+  try {
+    const channel = await client.channels.fetch(session.channelId);
+    if (!channel || !channel.messages) return;
+
+    const message = await channel.messages.fetch(session.messageId);
+
+    const container = buildSessionVotePanel(
+      session.votes.size,
+      session.status
+    );
+
+    await message.edit({
+      components: [container],
+    });
+  } catch (error) {
+    console.error('Could not update session vote:', error);
+  }
+}
+
+async function handleSessionVote(interaction) {
+  const session = sessionVotes.get(interaction.guildId);
+
+  if (!session || session.status !== 'pending') {
+    return replyV2(
+      interaction,
+      errorMessage('There is no active session vote right now.')
+    );
+  }
+
+  if (session.votes.has(interaction.user.id)) {
+    return replyV2(
+      interaction,
+      errorMessage('You have already voted.')
+    );
+  }
+
+  session.votes.add(interaction.user.id);
+
+  if (session.votes.size >= REQUIRED_SESSION_VOTES) {
+    session.status = 'active';
+  }
+
+  await interaction.deferUpdate();
+  await updateSessionVoteMessage(interaction.guildId);
+
+  if (session.status === 'active') {
+    await interaction.channel.send(
+      v2Options(
+        createPanel(
+          'Session Started',
+          'The required four votes have been reached.\n\n' +
+            'The Michigan State Roleplay session is now approved and started.',
+          banner('SESSION_BANNER'),
+          [],
+          false
+        )
+      )
+    );
+  }
+}
+
+async function shutdownSession(interaction) {
+  const session = sessionVotes.get(interaction.guildId);
+
+  if (session) {
+    session.status = 'shutdown';
+    await updateSessionVoteMessage(interaction.guildId);
+  }
+
+  const container = createPanel(
+    'Michigan State Roleplay | Session Shutdown',
+    'The session has been shut down.\n\n' +
+      `**Shutdown by:** ${interaction.user}\n` +
+      `**Date:** <t:${Math.floor(Date.now() / 1000)}:F>`,
+    banner('SESSION_BANNER'),
+    [],
+    false
+  );
+
+  await interaction.channel.send(v2Options(container));
+
+  return replyV2(
+    interaction,
+    successMessage('The session shutdown announcement has been posted.')
+  );
+}
+
+// ==========================================
+// TICKET PANEL
 // ==========================================
 
 function ticketMenu() {
   const menu = new StringSelectMenuBuilder()
     .setCustomId('ticket_create')
-    .setPlaceholder('Choose a support department')
-    .setMinValues(1)
-    .setMaxValues(1)
+    .setPlaceholder('Select a ticket category')
     .addOptions(
       {
-        label: 'Management Support',
+        label: 'Management Ticket',
         value: 'management',
         description: 'Contact the management team.',
       },
       {
-        label: 'Member Reports',
+        label: 'Report Ticket',
         value: 'report',
-        description: 'Report a member or an incident.',
+        description: 'Report a member or incident.',
       },
       {
         label: 'General Support',
         value: 'general',
-        description: 'Get help with general questions.',
+        description: 'Get general assistance.',
       }
     );
 
@@ -434,15 +611,15 @@ function ticketMenu() {
 
 async function sendTicketPanel(channel) {
   const container = createPanel(
-    'Michigan State Roleplay | Support Centre',
-    '## How can we help you?\n' +
-      'Welcome to the official support centre.\n\n' +
-      'Please select the department that best matches your request using the dropdown menu below.\n\n' +
-      '**Available Departments**\n' +
-      '- Management Support — Contact the management team.\n' +
-      '- Member Reports — Report a member or incident.\n' +
-      '- General Support — Get help with general questions.\n\n' +
-      '-# Please only open a ticket when you need assistance. Our team will respond as soon as possible.',
+    'Michigan State Roleplay | Support',
+    '## Need assistance?\n' +
+      'Welcome to our support centre!\n\n' +
+      'Select the appropriate ticket category below. ' +
+      'Our team will assist you as soon as possible.\n\n' +
+      '**Available departments:**\n' +
+      '- Management Support\n' +
+      '- Member Reports\n' +
+      '- General Support',
     banner('TICKET_BANNER'),
     [ticketMenu()]
   );
@@ -455,20 +632,54 @@ async function findExistingTicket(guild, userId) {
 
   return guild.channels.cache.find(channel =>
     channel.type === ChannelType.GuildText &&
-    channel.topic?.includes(`Ticket owner: ${userId}`)
+    channel.topic?.includes(`Ticket owner: ${userId}`) &&
+    !channel.topic?.includes('Status: deleted')
   );
 }
 
-function ticketCloseButtons() {
+function ticketButtons(status = 'open') {
+  const closed = status === 'closed';
+
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
-      .setCustomId('ticket_close_confirm')
-      .setLabel('Confirm Close')
-      .setStyle(ButtonStyle.Danger),
+      .setCustomId('ticket_claim')
+      .setLabel('Claim')
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(closed),
     new ButtonBuilder()
-      .setCustomId('ticket_close_cancel')
-      .setLabel('Cancel')
-      .setStyle(ButtonStyle.Secondary)
+      .setCustomId('ticket_close')
+      .setLabel('Close')
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(closed),
+    new ButtonBuilder()
+      .setCustomId('ticket_reopen')
+      .setLabel('Reopen')
+      .setStyle(ButtonStyle.Success)
+      .setDisabled(!closed),
+    new ButtonBuilder()
+      .setCustomId('ticket_transcript')
+      .setLabel('Transcript')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('ticket_delete')
+      .setLabel('Delete')
+      .setStyle(ButtonStyle.Danger)
+  );
+}
+
+function ticketControlPanel(status = 'open', claimedBy = null) {
+  const description = [
+    `**Status:** ${status === 'closed' ? 'Closed' : 'Open'}`,
+    claimedBy ? `**Claimed by:** <@${claimedBy}>` : '**Claimed by:** Unclaimed',
+    '',
+    'Use the buttons below to manage this ticket.',
+  ].join('\n');
+
+  return createPanel(
+    'Ticket Management',
+    description,
+    banner('TICKET_BANNER'),
+    [ticketButtons(status)]
   );
 }
 
@@ -567,6 +778,7 @@ async function createTicket(interaction, type) {
           PermissionsBitField.Flags.ReadMessageHistory,
           PermissionsBitField.Flags.ManageChannels,
           PermissionsBitField.Flags.ManageMessages,
+          PermissionsBitField.Flags.AttachFiles,
         ],
       },
     ];
@@ -587,30 +799,22 @@ async function createTicket(interaction, type) {
       type: ChannelType.GuildText,
       parent: category.id,
       permissionOverwrites,
-      topic: `Ticket owner: ${interaction.user.id} | Type: ${type}`,
+      topic: `Ticket owner: ${interaction.user.id} | Type: ${type} | Status: open`,
       reason: `Ticket created by ${interaction.user.tag}`,
     });
-
-    const closeButton = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId('ticket_close')
-        .setLabel('Close Ticket')
-        .setStyle(ButtonStyle.Danger)
-    );
 
     const mentionText = config.role
       ? `${roleMention(config.role)}\n\n`
       : '';
 
     const container = createPanel(
-      `Support | ${config.name}`,
+      config.name,
       `${mentionText}Welcome ${interaction.user}!\n\n` +
         'Your ticket has been created successfully.\n' +
         'Please explain your request and a member of our team will assist you.\n\n' +
-        `**Department:** ${config.name}\n` +
-        `**Opened by:** ${safeText(interaction.user.tag)}`,
+        `**Opened by:** ${interaction.user.tag}`,
       banner('TICKET_BANNER'),
-      [closeButton]
+      [ticketButtons('open')]
     );
 
     await channel.send({
@@ -634,13 +838,48 @@ async function createTicket(interaction, type) {
   }
 }
 
+async function handleTicketClaim(interaction) {
+  const channel = interaction.channel;
+
+  if (!isTicketStaff(interaction.member, channel)) {
+    return replyV2(
+      interaction,
+      errorMessage('Only ticket staff can claim tickets.')
+    );
+  }
+
+  const claimedMatch = channel.topic?.match(/Claimed by: (\d+)/);
+
+  if (claimedMatch) {
+    return replyV2(
+      interaction,
+      errorMessage(`This ticket has already been claimed by <@${claimedMatch[1]}>.`)
+    );
+  }
+
+  const newTopic = `${channel.topic || ''} | Claimed by: ${interaction.user.id}`;
+
+  await channel.setTopic(newTopic);
+
+  await interaction.reply({
+    content: `This ticket has been claimed by ${interaction.user}.`,
+    allowedMentions: { parse: [] },
+  });
+
+  await interaction.message.edit({
+    components: [
+      ticketControlPanel('open', interaction.user.id),
+    ],
+  });
+}
+
 async function handleTicketClose(interaction) {
-  const ownerId = interaction.channel.topic
-    ?.match(/Ticket owner: (\d+)/)?.[1];
+  const channel = interaction.channel;
+  const ownerId = channel.topic?.match(/Ticket owner: (\d+)/)?.[1];
 
   if (
     interaction.user.id !== ownerId &&
-    !isStaff(interaction.member)
+    !isTicketStaff(interaction.member, channel)
   ) {
     return replyV2(
       interaction,
@@ -648,28 +887,154 @@ async function handleTicketClose(interaction) {
     );
   }
 
-  const container = createPanel(
-    'Close Ticket?',
-    'Are you sure you want to close this ticket?\n\n' +
-      'Confirming will permanently delete this ticket channel.',
-    banner('TICKET_BANNER'),
-    [ticketCloseButtons()]
-  );
-
-  return replyV2(interaction, container);
-}
-
-async function confirmTicketClose(interaction) {
-  const ownerId = interaction.channel.topic
-    ?.match(/Ticket owner: (\d+)/)?.[1];
-
-  if (
-    interaction.user.id !== ownerId &&
-    !isStaff(interaction.member)
-  ) {
+  if (channel.topic?.includes('Status: closed')) {
     return replyV2(
       interaction,
-      errorMessage('You cannot close this ticket.')
+      errorMessage('This ticket is already closed.')
+    );
+  }
+
+  if (ownerId) {
+    await channel.permissionOverwrites.edit(ownerId, {
+      SendMessages: false,
+    }).catch(console.error);
+  }
+
+  const newTopic = (channel.topic || '')
+    .replace('Status: open', 'Status: closed');
+
+  await channel.setTopic(newTopic);
+
+  await interaction.update({
+    components: [
+      ticketControlPanel(
+        'closed',
+        channel.topic?.match(/Claimed by: (\d+)/)?.[1] || null
+      ),
+    ],
+  });
+
+  await channel.send({
+    content: `This ticket has been closed by ${interaction.user}.`,
+    allowedMentions: { parse: [] },
+  });
+}
+
+async function handleTicketReopen(interaction) {
+  const channel = interaction.channel;
+
+  if (!isTicketStaff(interaction.member, channel)) {
+    return replyV2(
+      interaction,
+      errorMessage('Only ticket staff can reopen tickets.')
+    );
+  }
+
+  const ownerId = channel.topic?.match(/Ticket owner: (\d+)/)?.[1];
+
+  if (!channel.topic?.includes('Status: closed')) {
+    return replyV2(
+      interaction,
+      errorMessage('This ticket is not closed.')
+    );
+  }
+
+  if (ownerId) {
+    await channel.permissionOverwrites.edit(ownerId, {
+      SendMessages: true,
+    }).catch(console.error);
+  }
+
+  await channel.setTopic(
+    (channel.topic || '').replace('Status: closed', 'Status: open')
+  );
+
+  await interaction.update({
+    components: [
+      ticketControlPanel(
+        'open',
+        channel.topic?.match(/Claimed by: (\d+)/)?.[1] || null
+      ),
+    ],
+  });
+
+  await channel.send({
+    content: `This ticket has been reopened by ${interaction.user}.`,
+    allowedMentions: { parse: [] },
+  });
+}
+
+async function createTicketTranscript(channel) {
+  const messages = await channel.messages.fetch({ limit: 100 });
+  const ordered = [...messages.values()].sort(
+    (a, b) => a.createdTimestamp - b.createdTimestamp
+  );
+
+  const lines = [
+    'Michigan State Roleplay - Ticket Transcript',
+    `Channel: #${channel.name}`,
+    `Channel ID: ${channel.id}`,
+    `Created: ${new Date(channel.createdTimestamp).toISOString()}`,
+    '',
+    '----------------------------------------',
+    '',
+  ];
+
+  for (const message of ordered) {
+    const timestamp = new Date(message.createdTimestamp).toISOString();
+    const author = message.author?.tag || 'Unknown user';
+    const content = message.content || '[No text content]';
+
+    lines.push(`[${timestamp}] ${author}:`);
+    lines.push(content);
+
+    if (message.attachments.size > 0) {
+      for (const attachment of message.attachments.values()) {
+        lines.push(`Attachment: ${attachment.url}`);
+      }
+    }
+
+    lines.push('');
+  }
+
+  return Buffer.from(lines.join('\n'), 'utf8');
+}
+
+async function handleTicketTranscript(interaction) {
+  if (!isTicketStaff(interaction.member, interaction.channel)) {
+    return replyV2(
+      interaction,
+      errorMessage('Only ticket staff can create transcripts.')
+    );
+  }
+
+  await interaction.deferReply({
+    flags: MessageFlags.Ephemeral | V2,
+  });
+
+  const buffer = await createTicketTranscript(interaction.channel);
+
+  const attachment = new AttachmentBuilder(buffer, {
+    name: `ticket-${interaction.channel.id}-transcript.txt`,
+  });
+
+  await interaction.channel.send({
+    content: `Ticket transcript requested by ${interaction.user}.`,
+    files: [attachment],
+    allowedMentions: { parse: [] },
+  });
+
+  return replyV2(
+    interaction,
+    successMessage('The ticket transcript has been created.')
+  );
+}
+
+async function handleTicketDelete(interaction) {
+  if (!isTicketStaff(interaction.member, interaction.channel)) {
+    return replyV2(
+      interaction,
+      errorMessage('Only ticket staff can delete tickets.')
     );
   }
 
@@ -681,7 +1046,7 @@ async function confirmTicketClose(interaction) {
   const channel = interaction.channel;
 
   setTimeout(() => {
-    channel.delete('Ticket closed by user or staff member').catch(console.error);
+    channel.delete('Ticket deleted by staff').catch(console.error);
   }, 5000);
 }
 
@@ -910,6 +1275,18 @@ const commands = [
   ...moderationCommands(),
 
   new SlashCommandBuilder()
+    .setName('session-start')
+    .setDescription('Post a session vote. Four votes are required.'),
+
+  new SlashCommandBuilder()
+    .setName('session-shutdown')
+    .setDescription('Announce a session shutdown.'),
+
+  new SlashCommandBuilder()
+    .setName('session-status')
+    .setDescription('View the current session status.'),
+
+  new SlashCommandBuilder()
     .setName('ping')
     .setDescription('Check the bot latency.'),
 
@@ -1089,19 +1466,28 @@ client.on('interactionCreate', async interaction => {
         return;
       }
 
+      if (interaction.customId === 'session_vote') {
+        return handleSessionVote(interaction);
+      }
+
+      if (interaction.customId === 'ticket_claim') {
+        return handleTicketClaim(interaction);
+      }
+
       if (interaction.customId === 'ticket_close') {
         return handleTicketClose(interaction);
       }
 
-      if (interaction.customId === 'ticket_close_cancel') {
-        return replyV2(
-          interaction,
-          successMessage('Ticket closure cancelled.')
-        );
+      if (interaction.customId === 'ticket_reopen') {
+        return handleTicketReopen(interaction);
       }
 
-      if (interaction.customId === 'ticket_close_confirm') {
-        return confirmTicketClose(interaction);
+      if (interaction.customId === 'ticket_transcript') {
+        return handleTicketTranscript(interaction);
+      }
+
+      if (interaction.customId === 'ticket_delete') {
+        return handleTicketDelete(interaction);
       }
 
       if (
@@ -1136,6 +1522,8 @@ client.on('interactionCreate', async interaction => {
       'clear',
       'promote',
       'infraction',
+      'session-start',
+      'session-shutdown',
     ];
 
     if (
@@ -1145,6 +1533,62 @@ client.on('interactionCreate', async interaction => {
       return replyV2(
         interaction,
         errorMessage('You do not have permission to use this command.')
+      );
+    }
+
+    // SESSION START
+    if (command === 'session-start') {
+      const result = await sendSessionVote(interaction.channel);
+
+      if (result.error) {
+        return replyV2(
+          interaction,
+          errorMessage(result.error)
+        );
+      }
+
+      return replyV2(
+        interaction,
+        successMessage(
+          `The session vote has been posted in ${interaction.channel}.\n\n` +
+          `Four unique votes are required to start the session.`
+        )
+      );
+    }
+
+    // SESSION SHUTDOWN
+    if (command === 'session-shutdown') {
+      return shutdownSession(interaction);
+    }
+
+    // SESSION STATUS
+    if (command === 'session-status') {
+      const session = sessionVotes.get(interaction.guildId);
+
+      let status = 'No session has been started.';
+      let voteInfo = '';
+
+      if (session) {
+        if (session.status === 'pending') {
+          status = 'Awaiting votes.';
+          voteInfo = `**Votes:** ${session.votes.size}/${REQUIRED_SESSION_VOTES}`;
+        } else if (session.status === 'active') {
+          status = 'Session is active.';
+          voteInfo = `**Votes:** ${session.votes.size}/${REQUIRED_SESSION_VOTES}`;
+        } else if (session.status === 'shutdown') {
+          status = 'Session has been shut down.';
+        }
+      }
+
+      return replyV2(
+        interaction,
+        createPanel(
+          'Michigan State Roleplay | Session Status',
+          `**Status:** ${status}\n${voteInfo}`,
+          banner('SESSION_BANNER'),
+          [],
+          false
+        )
       );
     }
 
@@ -1488,6 +1932,7 @@ client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}`);
   console.log('Michigan State Roleplay Bot is ready!');
   console.log('Session panels will automatically refresh every 30 seconds.');
+  console.log('Session voting requires four unique votes.');
 
   try {
     await registerCommands();
