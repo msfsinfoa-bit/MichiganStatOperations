@@ -1,4 +1,3 @@
-
 require('dotenv').config();
 
 const http = require('node:http');
@@ -69,6 +68,48 @@ const TICKET_TYPES = {
 };
 
 // ==========================================
+// DASHBOARD CONTENT (edit your rules here)
+// ==========================================
+
+const DASHBOARD_TEXT =
+  '>>> By being a member of the community you agree to adhere to all ' +
+  'regulations listed, as well as the common sense clause covering anything ' +
+  'not listed. Staff reserve the right to moderate you at their discretion ' +
+  'at all times.';
+
+const INGAME_REGULATIONS = [
+  '>>> **1. Realistic Roleplay**\nAct as your character realistically would. __Fail RP__ is not permitted.',
+  '',
+  '**2. No RDM or VDM**\nNever kill or run over players without a valid roleplay reason.',
+  '',
+  '**3. New Life Rule**\nAfter dying, do **not** return to the scene or seek revenge.',
+  '',
+  '**4. No Metagaming or Powergaming**\nDo not use out-of-character information or force outcomes on others.',
+  '',
+  '**5. No Combat Logging**\nDo not leave the game to avoid a roleplay situation.',
+  '',
+  '**6. Priorities**\nBank robberies, jewelry robberies and hostage scenes require **staff approval**.',
+  '',
+  '-# The common sense clause applies to anything not listed.',
+].join('\n');
+
+const DISCORD_REGULATIONS = [
+  '>>> **1. Be Respectful**\nNo harassment, hate speech or discrimination.',
+  '',
+  '**2. No Spam**\nDo not flood channels or **mass ping** members and staff.',
+  '',
+  '**3. Keep It Appropriate**\nNo NSFW, graphic or offensive content.',
+  '',
+  '**4. No Advertising**\nDo not promote other servers, including in DMs.',
+  '',
+  '**5. Use the Correct Channels**\nKeep conversations where they belong.',
+  '',
+  "**6. Follow Discord's Rules**\nThe Discord Terms of Service and Community Guidelines apply.",
+  '',
+  '-# The common sense clause applies to anything not listed.',
+].join('\n');
+
+// ==========================================
 // RAILWAY WEB SERVER
 // ==========================================
 
@@ -119,6 +160,21 @@ function banner(environmentVariable) {
   return isValidUrl(value) ? value : '';
 }
 
+function parseEmoji(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+
+  const custom = text.match(/^<(a?):(\w+):(\d+)>$/);
+  if (custom) {
+    return { animated: custom[1] === 'a', name: custom[2], id: custom[3] };
+  }
+
+  if (/^\d{17,20}$/.test(text)) return { id: text };
+
+  // Standard unicode emoji
+  return /\p{Extended_Pictographic}/u.test(text) ? { name: text } : null;
+}
+
 function v2Options(container, ephemeral = false) {
   return {
     components: [container],
@@ -142,7 +198,14 @@ async function replyV2(interaction, container, ephemeral = true) {
   return interaction.reply(options);
 }
 
-function createPanel(title, description, bannerUrl = '', extra = [], includeFooter = true) {
+function createPanel(
+  title,
+  description,
+  bannerUrl = '',
+  extra = [],
+  includeFooter = true,
+  footerUrl = E.FOOTER_IMAGE
+) {
   const container = new ContainerBuilder();
 
   if (isValidUrl(bannerUrl)) {
@@ -163,10 +226,10 @@ function createPanel(title, description, bannerUrl = '', extra = [], includeFoot
     }
   }
 
-  if (includeFooter && isValidUrl(E.FOOTER_IMAGE)) {
+  if (includeFooter && isValidUrl(footerUrl)) {
     container.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems({
-        media: { url: E.FOOTER_IMAGE },
+        media: { url: footerUrl },
       })
     );
   }
@@ -295,6 +358,133 @@ function getQueue(data) {
   const queue = data.Queue || data.queue || [];
   return Array.isArray(queue) ? queue : [];
 }
+
+// ==========================================
+// DASHBOARD PANEL
+// ==========================================
+
+function dashboardMenu() {
+  const options = [
+    {
+      label: 'In-Game Regulations',
+      value: 'ingame',
+      description: 'Rules for roleplay in ER:LC.',
+      emoji: parseEmoji(E.INGAME_EMOJI),
+    },
+    {
+      label: 'Discord Regulations',
+      value: 'discord',
+      description: 'Rules for our Discord server.',
+      emoji: parseEmoji(E.DISCORD_EMOJI),
+    },
+    {
+      label: 'Important Links',
+      value: 'links',
+      description: 'Useful community links.',
+      emoji: parseEmoji(E.LINKS_EMOJI),
+    },
+  ].map(({ emoji, ...option }) => (emoji ? { ...option, emoji } : option));
+
+  return new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId('dashboard_select')
+      .setPlaceholder('Select an option')
+      .addOptions(options)
+  );
+}
+
+function dashboardPanel(title, description, rows = []) {
+  return createPanel(
+    title,
+    description,
+    banner('DASHBOARD_BANNER'),
+    rows,
+    true,
+    banner('DASHBOARD_FOOTER') || E.FOOTER_IMAGE
+  );
+}
+
+function buildDashboardPanel() {
+  return dashboardPanel(
+    'Michigan State Roleplay | Dashboard',
+    DASHBOARD_TEXT,
+    [dashboardMenu()]
+  );
+}
+
+async function sendDashboardPanel(channel) {
+  return channel.send(v2Options(buildDashboardPanel()));
+}
+
+function importantLinkButtons() {
+  const buttons = [];
+
+  for (let i = 1; i <= 5; i++) {
+    const name = E[`LINK_${i}_NAME`]?.trim();
+    const url = E[`LINK_${i}_URL`]?.trim();
+
+    if (!name || !isValidUrl(url)) continue;
+
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel(name.slice(0, 80))
+        .setStyle(ButtonStyle.Link)
+        .setURL(url)
+    );
+  }
+
+  return buttons.length
+    ? [new ActionRowBuilder().addComponents(buttons)]
+    : [];
+}
+
+async function handleDashboardSelect(interaction) {
+  const choice = interaction.values[0];
+  let container;
+
+  if (choice === 'ingame') {
+    container = dashboardPanel('In-Game Regulations', INGAME_REGULATIONS);
+  } else if (choice === 'discord') {
+    container = dashboardPanel('Discord Regulations', DISCORD_REGULATIONS);
+  } else {
+    const rows = importantLinkButtons();
+
+    container = dashboardPanel(
+      'Important Links',
+      rows.length
+        ? '>>> Use the **buttons** below to access our important links.'
+        : '>>> No links have been configured yet.',
+      rows
+    );
+  }
+
+  // Resets the dropdown so the same option can be picked again
+  await interaction.update({ components: [buildDashboardPanel()] });
+
+  await interaction.followUp(v2Options(container, true));
+}
+
+// ==========================================
+// WELCOME MESSAGES
+// ==========================================
+
+client.on('guildMemberAdd', async member => {
+  if (!E.WELCOME_CHANNEL_ID) return;
+
+  try {
+    const channel = await member.guild.channels.fetch(E.WELCOME_CHANNEL_ID);
+    if (!channel?.isTextBased()) return;
+
+    const emoji = E.WELCOME_EMOJI?.trim() || '👋';
+
+    await channel.send({
+      content: `>>> ${emoji} Welcome to **Michigan State Roleplay**, hope you enjoy and stay!`,
+      allowedMentions: { parse: [] },
+    });
+  } catch (error) {
+    console.error('Welcome message failed:', error);
+  }
+});
 
 // ==========================================
 // VERIFICATION PANEL
@@ -1396,6 +1586,14 @@ client.on('messageCreate', async message => {
   const content = message.content.trim();
 
   try {
+    if (content === `${PREFIX}dashboard`) {
+      if (!isStaff(message.member)) return;
+
+      await sendDashboardPanel(message.channel);
+      await message.delete().catch(() => {});
+      return;
+    }
+
     if (content === `${PREFIX}verifypanel`) {
       if (!isStaff(message.member)) return;
 
@@ -1467,45 +1665,49 @@ client.on('interactionCreate', async interaction => {
       }
 
       if (interaction.customId === 'session_vote') {
-        return handleSessionVote(interaction);
+        return await handleSessionVote(interaction);
       }
 
       if (interaction.customId === 'ticket_claim') {
-        return handleTicketClaim(interaction);
+        return await handleTicketClaim(interaction);
       }
 
       if (interaction.customId === 'ticket_close') {
-        return handleTicketClose(interaction);
+        return await handleTicketClose(interaction);
       }
 
       if (interaction.customId === 'ticket_reopen') {
-        return handleTicketReopen(interaction);
+        return await handleTicketReopen(interaction);
       }
 
       if (interaction.customId === 'ticket_transcript') {
-        return handleTicketTranscript(interaction);
+        return await handleTicketTranscript(interaction);
       }
 
       if (interaction.customId === 'ticket_delete') {
-        return handleTicketDelete(interaction);
+        return await handleTicketDelete(interaction);
       }
 
       if (
         interaction.customId.startsWith('priority_approve_') ||
         interaction.customId.startsWith('priority_deny_')
       ) {
-        return handlePriorityDecision(interaction);
+        return await handlePriorityDecision(interaction);
       }
     }
 
     // SELECT MENUS
     if (interaction.isStringSelectMenu()) {
+      if (interaction.customId === 'dashboard_select') {
+        return await handleDashboardSelect(interaction);
+      }
+
       if (interaction.customId === 'ticket_create') {
-        return createTicket(interaction, interaction.values[0]);
+        return await createTicket(interaction, interaction.values[0]);
       }
 
       if (interaction.customId === 'priority_request') {
-        return submitPriorityRequest(interaction);
+        return await submitPriorityRequest(interaction);
       }
     }
 
@@ -1558,7 +1760,7 @@ client.on('interactionCreate', async interaction => {
 
     // SESSION SHUTDOWN
     if (command === 'session-shutdown') {
-      return shutdownSession(interaction);
+      return await shutdownSession(interaction);
     }
 
     // SESSION STATUS
