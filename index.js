@@ -37,6 +37,7 @@ const client = new Client({
 
 const sessionMessages = new Map();
 const sessionVotes = new Map();
+const closingTickets = new Set();
 const SESSION_REFRESH_MS = 30000;
 const REQUIRED_SESSION_VOTES = 4;
 
@@ -827,25 +828,17 @@ async function findExistingTicket(guild, userId) {
   );
 }
 
-function ticketButtons(status = 'open') {
-  const closed = status === 'closed';
-
+// All ticket buttons use the neutral grey style
+function ticketButtons() {
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId('ticket_claim')
       .setLabel('Claim')
-      .setStyle(ButtonStyle.Primary)
-      .setDisabled(closed),
+      .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId('ticket_close')
       .setLabel('Close')
-      .setStyle(ButtonStyle.Danger)
-      .setDisabled(closed),
-    new ButtonBuilder()
-      .setCustomId('ticket_reopen')
-      .setLabel('Reopen')
-      .setStyle(ButtonStyle.Success)
-      .setDisabled(!closed),
+      .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId('ticket_transcript')
       .setLabel('Transcript')
@@ -853,7 +846,7 @@ function ticketButtons(status = 'open') {
     new ButtonBuilder()
       .setCustomId('ticket_delete')
       .setLabel('Delete')
-      .setStyle(ButtonStyle.Danger)
+      .setStyle(ButtonStyle.Secondary)
   );
 }
 
@@ -869,7 +862,7 @@ function ticketControlPanel(status = 'open', claimedBy = null) {
     'Ticket Management',
     description,
     banner('TICKET_BANNER'),
-    [ticketButtons(status)]
+    [ticketButtons()]
   );
 }
 
@@ -1004,7 +997,7 @@ async function createTicket(interaction, type) {
         'Please explain your request and a member of our team will assist you.\n\n' +
         `**Opened by:** ${interaction.user.tag}`,
       banner('TICKET_BANNER'),
-      [ticketButtons('open')]
+      [ticketButtons()]
     );
 
     await channel.send({
@@ -1063,100 +1056,30 @@ async function handleTicketClaim(interaction) {
   });
 }
 
-async function handleTicketClose(interaction) {
-  const channel = interaction.channel;
-  const ownerId = channel.topic?.match(/Ticket owner: (\d+)/)?.[1];
-
-  if (
-    interaction.user.id !== ownerId &&
-    !isTicketStaff(interaction.member, channel)
-  ) {
-    return replyV2(
-      interaction,
-      errorMessage('You cannot close this ticket.')
-    );
-  }
-
-  if (channel.topic?.includes('Status: closed')) {
-    return replyV2(
-      interaction,
-      errorMessage('This ticket is already closed.')
-    );
-  }
-
-  if (ownerId) {
-    await channel.permissionOverwrites.edit(ownerId, {
-      SendMessages: false,
-    }).catch(console.error);
-  }
-
-  const newTopic = (channel.topic || '')
-    .replace('Status: open', 'Status: closed');
-
-  await channel.setTopic(newTopic);
-
-  await interaction.update({
-    components: [
-      ticketControlPanel(
-        'closed',
-        channel.topic?.match(/Claimed by: (\d+)/)?.[1] || null
-      ),
-    ],
-  });
-
-  await channel.send({
-    content: `This ticket has been closed by ${interaction.user}.`,
-    allowedMentions: { parse: [] },
-  });
-}
-
-async function handleTicketReopen(interaction) {
-  const channel = interaction.channel;
-
-  if (!isTicketStaff(interaction.member, channel)) {
-    return replyV2(
-      interaction,
-      errorMessage('Only ticket staff can reopen tickets.')
-    );
-  }
-
-  const ownerId = channel.topic?.match(/Ticket owner: (\d+)/)?.[1];
-
-  if (!channel.topic?.includes('Status: closed')) {
-    return replyV2(
-      interaction,
-      errorMessage('This ticket is not closed.')
-    );
-  }
-
-  if (ownerId) {
-    await channel.permissionOverwrites.edit(ownerId, {
-      SendMessages: true,
-    }).catch(console.error);
-  }
-
-  await channel.setTopic(
-    (channel.topic || '').replace('Status: closed', 'Status: open')
-  );
-
-  await interaction.update({
-    components: [
-      ticketControlPanel(
-        'open',
-        channel.topic?.match(/Claimed by: (\d+)/)?.[1] || null
-      ),
-    ],
-  });
-
-  await channel.send({
-    content: `This ticket has been reopened by ${interaction.user}.`,
-    allowedMentions: { parse: [] },
-  });
-}
+// ------------------------------------------
+// Transcripts
+// ------------------------------------------
 
 async function createTicketTranscript(channel) {
-  const messages = await channel.messages.fetch({ limit: 100 });
-  const ordered = [...messages.values()].sort(
+  // Fetch up to 1000 messages (100 per request)
+  const collected = [];
+  let before;
+
+  while (collected.length < 1000) {
+    const batch = await channel.messages.fetch({
+      limit: 100,
+      ...(before ? { before } : {}),
+    });
+
+    if (batch.size === 0) break;
+
+    collected.push(...batch.values());
+    before = batch.last().id;
+
+    if (batch.size < 100) break;
+  }
+
+  const ordered = collected.sort(
     (a, b) => a.createdTimestamp - b.createdTimestamp
   );
 
@@ -1188,6 +1111,154 @@ async function createTicketTranscript(channel) {
   }
 
   return Buffer.from(lines.join('\n'), 'utf8');
+}
+
+// Sends the transcript to the ticket owner's DMs and the transcript channel
+async function deliverTranscript(channel, closedBy) {
+  const ownerId = channel.topic?.match(/Ticket owner: (\d+)/)?.[1];
+  const claimedBy = channel.topic?.match(/Claimed by: (\d+)/)?.[1];
+  const type = channel.topic?.match(/Type: ([a-z]+)/)?.[1];
+  const typeName = TICKET_TYPES[type]?.name || 'Ticket';
+
+  const buffer = await createTicketTranscript(channel);
+  const fileName = `${channel.name}-${channel.id}-transcript.txt`;
+  const makeFile = () => new AttachmentBuilder(buffer, { name: fileName });
+
+  // DM to the ticket owner
+  let dmDelivered = false;
+
+  if (ownerId) {
+    const owner = await client.users.fetch(ownerId).catch(() => null);
+
+    if (owner) {
+      const dm = await owner
+        .send({
+          content:
+            `Your **${typeName}** (#${channel.name}) in **Michigan State Roleplay** ` +
+            `has been closed by **${closedBy.tag}**.\n` +
+            'The transcript is attached below.',
+          files: [makeFile()],
+        })
+        .catch(() => null);
+
+      dmDelivered = Boolean(dm);
+    }
+  }
+
+  // Transcript log channel
+  let logDelivered = false;
+
+  if (E.TRANSCRIPT_CHANNEL_ID) {
+    const logChannel = await channel.guild.channels
+      .fetch(E.TRANSCRIPT_CHANNEL_ID)
+      .catch(() => null);
+
+    if (logChannel && logChannel.isTextBased() && logChannel.send) {
+      const log = await logChannel
+        .send({
+          content: [
+            '**Ticket Closed**',
+            `**Ticket:** #${channel.name}`,
+            `**Type:** ${typeName}`,
+            `**Owner:** ${ownerId ? `<@${ownerId}>` : 'Unknown'}`,
+            `**Claimed by:** ${claimedBy ? `<@${claimedBy}>` : 'Unclaimed'}`,
+            `**Closed by:** ${closedBy}`,
+            `**Owner DM:** ${dmDelivered ? 'Delivered' : 'Could not deliver'}`,
+          ].join('\n'),
+          files: [makeFile()],
+          allowedMentions: { parse: [] },
+        })
+        .catch(error => {
+          console.error('Transcript channel send failed:', error);
+          return null;
+        });
+
+      logDelivered = Boolean(log);
+    } else {
+      console.error('TRANSCRIPT_CHANNEL_ID is invalid or not a text channel.');
+    }
+  } else {
+    console.error('TRANSCRIPT_CHANNEL_ID is missing from the variables.');
+  }
+
+  return { dmDelivered, logDelivered };
+}
+
+// ------------------------------------------
+// Close = transcript to DMs + channel, then auto delete
+// ------------------------------------------
+
+async function handleTicketClose(interaction) {
+  const channel = interaction.channel;
+  const ownerId = channel.topic?.match(/Ticket owner: (\d+)/)?.[1];
+
+  if (
+    interaction.user.id !== ownerId &&
+    !isTicketStaff(interaction.member, channel)
+  ) {
+    return replyV2(
+      interaction,
+      errorMessage('You cannot close this ticket.')
+    );
+  }
+
+  if (closingTickets.has(channel.id)) {
+    return replyV2(
+      interaction,
+      errorMessage('This ticket is already being closed.')
+    );
+  }
+
+  closingTickets.add(channel.id);
+
+  try {
+    await interaction.reply({
+      content: `This ticket has been closed by ${interaction.user}. Saving the transcript...`,
+      allowedMentions: { parse: [] },
+    });
+
+    const { dmDelivered, logDelivered } = await deliverTranscript(
+      channel,
+      interaction.user
+    );
+
+    // Never delete the ticket if the transcript could not be saved anywhere
+    if (!dmDelivered && !logDelivered) {
+      closingTickets.delete(channel.id);
+
+      await channel.send({
+        content:
+          'The transcript could not be delivered to the ticket owner or the ' +
+          'transcript channel, so this ticket has **not** been deleted.\n' +
+          'Check `TRANSCRIPT_CHANNEL_ID` and the bot permissions, then try again.',
+        allowedMentions: { parse: [] },
+      });
+
+      return;
+    }
+
+    await channel.send({
+      content:
+        'The transcript has been sent' +
+        `${dmDelivered ? ' to the ticket owner' : ''}` +
+        `${dmDelivered && logDelivered ? ' and' : ''}` +
+        `${logDelivered ? ' to the transcript channel' : ''}.\n` +
+        'This ticket will be deleted in 5 seconds.',
+      allowedMentions: { parse: [] },
+    });
+
+    setTimeout(() => {
+      channel
+        .delete(`Ticket closed by ${interaction.user.tag}`)
+        .catch(error => {
+          console.error('Ticket auto delete failed:', error);
+          closingTickets.delete(channel.id);
+        });
+    }, 5000);
+  } catch (error) {
+    closingTickets.delete(channel.id);
+    throw error;
+  }
 }
 
 async function handleTicketTranscript(interaction) {
@@ -1676,10 +1747,6 @@ client.on('interactionCreate', async interaction => {
         return await handleTicketClose(interaction);
       }
 
-      if (interaction.customId === 'ticket_reopen') {
-        return await handleTicketReopen(interaction);
-      }
-
       if (interaction.customId === 'ticket_transcript') {
         return await handleTicketTranscript(interaction);
       }
@@ -2109,27 +2176,80 @@ client.on('interactionCreate', async interaction => {
 });
 
 // ==========================================
+// ROTATING BOT STATUS (DISPLAY_STATUS)
+// ==========================================
+
+const STATUS_TYPES = {
+  PLAYING: 0,
+  STREAMING: 1,
+  LISTENING: 2,
+  WATCHING: 3,
+  CUSTOM: 4,
+  COMPETING: 5,
+};
+
+let statusIndex = 0;
+
+// DISPLAY_STATUS holds several messages separated by |
+// Falls back to the old BOT_STATUS variable, then the server name.
+function getStatusMessages() {
+  const raw = E.DISPLAY_STATUS || E.BOT_STATUS || 'Michigan State Roleplay';
+
+  const messages = raw
+    .split('|')
+    .map(text => text.trim())
+    .filter(Boolean);
+
+  return messages.length ? messages : ['Michigan State Roleplay'];
+}
+
+function applyStatus() {
+  const messages = getStatusMessages();
+  const raw = messages[statusIndex % messages.length];
+  statusIndex = (statusIndex + 1) % messages.length;
+
+  const members = client.guilds.cache.reduce(
+    (total, guild) => total + guild.memberCount,
+    0
+  );
+
+  const text = raw.replace(/\{members\}/gi, String(members)).slice(0, 128);
+
+  const type =
+    STATUS_TYPES[
+      String(E.DISPLAY_STATUS_TYPE || E.BOT_STATUS_TYPE || 'WATCHING')
+        .toUpperCase()
+    ] ?? 3;
+
+  // Custom status uses the "state" field instead of a name
+  const activity = type === 4
+    ? { name: 'Custom Status', state: text, type }
+    : { name: text, type };
+
+  client.user.setPresence({
+    activities: [activity],
+    status: E.DISPLAY_STATUS_STATE || E.BOT_STATUS_STATE || 'online',
+  });
+}
+
+// ==========================================
 // READY
 // ==========================================
 
 client.once('clientReady', async () => {
-  const statusTypes = {
-    PLAYING: 0,
-    STREAMING: 1,
-    LISTENING: 2,
-    WATCHING: 3,
-    COMPETING: 5,
-  };
+  applyStatus();
 
-  client.user.setPresence({
-    activities: [
-      {
-        name: E.BOT_STATUS || 'Michigan State Roleplay',
-        type: statusTypes[E.BOT_STATUS_TYPE?.toUpperCase()] ?? 3,
-      },
-    ],
-    status: E.BOT_STATUS_STATE || 'online',
-  });
+  const statusMessages = getStatusMessages();
+
+  if (statusMessages.length > 1) {
+    // Discord limits presence updates, so never go below 15 seconds
+    const intervalSeconds = Math.max(
+      Number(E.DISPLAY_STATUS_INTERVAL) || 30,
+      15
+    );
+
+    setInterval(applyStatus, intervalSeconds * 1000);
+  }
 
   console.log(`Logged in as ${client.user.tag}`);
   console.log('Michigan State Roleplay Bot is ready!');
