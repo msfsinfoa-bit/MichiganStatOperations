@@ -18,26 +18,6 @@ const {
   SlashCommandBuilder,
   REST,
   Routes,
-require('dotenv').config();
-
-const http = require('node:http');
-const {
-  Client,
-  GatewayIntentBits,
-  Partials,
-  MessageFlags,
-  PermissionsBitField,
-  ChannelType,
-  ButtonBuilder,
-  ButtonStyle,
-  ActionRowBuilder,
-  StringSelectMenuBuilder,
-  ContainerBuilder,
-  TextDisplayBuilder,
-  MediaGalleryBuilder,
-  SlashCommandBuilder,
-  REST,
-  Routes,
   AttachmentBuilder,
 } = require('discord.js');
 
@@ -1716,58 +1696,7 @@ client.on('messageCreate', async message => {
       await message.delete().catch(() => {});
       return;
     }
-    if (/^!dm(\s|$)/i.test(content)) {
-      if (!isStaff(message.member)) return;
 
-      const match = content.match(
-        /^!dm\s+(?:<@!?(\d{17,20})>|(\d{17,20}))\s+([\s\S]+)$/i
-      );
-
-      if (!match) {
-        await message.reply({
-          content: 'Usage: `!dm @user your message` (a user ID also works).',
-          allowedMentions: { parse: [], repliedUser: false },
-        });
-        return;
-      }
-
-      const userId = match[1] || match[2];
-      const text = match[3].trim();
-
-      const target = await client.users.fetch(userId).catch(() => null);
-
-      if (!target) {
-        await message.reply({
-          content: 'I could not find that user.',
-          allowedMentions: { parse: [], repliedUser: false },
-        });
-        return;
-      }
-
-      if (target.bot) {
-        await message.reply({
-          content: 'I cannot send DMs to bots.',
-          allowedMentions: { parse: [], repliedUser: false },
-        });
-        return;
-      }
-
-      const dmContainer = createPanel(
-        'Message from Michigan State Roleplay',
-        `${safeText(text)}\n\n-# Sent by ${message.author.tag}`,
-        banner('STAFF_BANNER')
-      );
-
-      const dm = await target.send(v2Options(dmContainer)).catch(() => null);
-
-      await message.reply({
-        content: dm
-          ? `DM delivered to **${target.tag}**.`
-          : `Could not DM **${target.tag}**. They may have DMs closed.`,
-        allowedMentions: { parse: [], repliedUser: false },
-      });
-      return;
-    }
     if (content.startsWith(`${PREFIX}say `)) {
       if (!isStaff(message.member)) return;
 
