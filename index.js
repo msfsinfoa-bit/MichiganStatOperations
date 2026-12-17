@@ -1,6 +1,8 @@
 require('dotenv').config();
 
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const {
   Client,
   GatewayIntentBits,
@@ -31,6 +33,7 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildVoiceStates,
   ],
   partials: [Partials.Channel, Partials.Message],
 });
@@ -255,6 +258,12 @@ function isStaff(member) {
   );
 }
 
+// Full staff, or anyone holding the optional MOD_ROLE_ID role
+function isMod(member) {
+  if (isStaff(member)) return true;
+  return Boolean(E.MOD_ROLE_ID && member?.roles?.cache?.has(E.MOD_ROLE_ID));
+}
+
 function isTicketStaff(member, channel) {
   if (isStaff(member)) return true;
   if (!member) return false;
@@ -469,6 +478,13 @@ async function handleDashboardSelect(interaction) {
 // WELCOME MESSAGES
 // ==========================================
 
+// WELCOME_EMOJI can be <:name:id>, <a:name:id>, a bare ID or a normal emoji
+function welcomeEmoji() {
+  const value = E.WELCOME_EMOJI?.trim();
+  if (!value) return '👋';
+  return /^\d{17,20}$/.test(value) ? `<:welcome:${value}>` : value;
+}
+
 client.on('guildMemberAdd', async member => {
   if (!E.WELCOME_CHANNEL_ID) return;
 
@@ -476,11 +492,10 @@ client.on('guildMemberAdd', async member => {
     const channel = await member.guild.channels.fetch(E.WELCOME_CHANNEL_ID);
     if (!channel?.isTextBased()) return;
 
-    const emoji = E.WELCOME_EMOJI?.trim() || '👋';
-
+    // ">>>" must be at the very start, or Discord shows it as plain text
     await channel.send({
-      content: `>>> ${emoji} Welcome to **Michigan State Roleplay**, hope you enjoy and stay!`,
-      allowedMentions: { parse: [] },
+      content: `>>> ${welcomeEmoji()} Welcome to ${member} **Michigan State Roleplay**! Hope you enjoy and stay.`,
+      allowedMentions: { users: [member.id] },
     });
   } catch (error) {
     console.error('Welcome message failed:', error);
@@ -1451,69 +1466,392 @@ async function handlePriorityDecision(interaction) {
 }
 
 // ==========================================
+// WARNING STORAGE
+// ==========================================
+
+// Set DATA_DIR to a Railway volume path, or warnings reset on every deploy
+const DATA_DIR = E.DATA_DIR || __dirname;
+const WARNINGS_FILE = path.join(DATA_DIR, 'warnings.json');
+
+function loadWarnings() {
+  try {
+    return JSON.parse(fs.readFileSync(WARNINGS_FILE, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error; // never overwrite a file that could not be read
+  }
+}
+
+function saveWarnings(data) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(WARNINGS_FILE, JSON.stringify(data, null, 2));
+}
+
+// ==========================================
 // MODERATION COMMANDS
 // ==========================================
 
+function command(name, description) {
+  return new SlashCommandBuilder().setName(name).setDescription(description);
+}
+
+const userOpt = (required = true) => o =>
+  o.setName('user').setDescription('Member').setRequired(required);
+const reasonOpt = (required = true) => o =>
+  o.setName('reason').setDescription('Reason').setRequired(required).setMaxLength(400);
+const textOpt = (name, description, max = 1500) => o =>
+  o.setName(name).setDescription(description).setRequired(true).setMaxLength(max);
+
 function moderationCommands() {
   return [
-    new SlashCommandBuilder()
-      .setName('kick')
-      .setDescription('Kick a member.')
-      .addUserOption(o =>
-        o.setName('user').setDescription('Member').setRequired(true)
-      )
-      .addStringOption(o =>
-        o.setName('reason').setDescription('Reason').setRequired(true)
-      ),
-
-    new SlashCommandBuilder()
-      .setName('ban')
-      .setDescription('Ban a member.')
-      .addUserOption(o =>
-        o.setName('user').setDescription('Member').setRequired(true)
-      )
-      .addStringOption(o =>
-        o.setName('reason').setDescription('Reason').setRequired(true)
-      ),
-
-    new SlashCommandBuilder()
-      .setName('timeout')
-      .setDescription('Timeout a member.')
-      .addUserOption(o =>
-        o.setName('user').setDescription('Member').setRequired(true)
-      )
+    command('kick', 'Kick a member.').addUserOption(userOpt()).addStringOption(reasonOpt()),
+    command('ban', 'Ban a user.').addUserOption(userOpt()).addStringOption(reasonOpt()),
+    command('softban', 'Ban then unban to remove a member and their recent messages.')
+      .addUserOption(userOpt()).addStringOption(reasonOpt()),
+    command('unban', 'Unban a user by ID.')
+      .addStringOption(textOpt('user_id', 'User ID', 20)).addStringOption(reasonOpt()),
+    command('timeout', 'Timeout a member.')
+      .addUserOption(userOpt())
       .addIntegerOption(o =>
-        o.setName('minutes')
-          .setDescription('Duration in minutes')
-          .setRequired(true)
-          .setMinValue(1)
-          .setMaxValue(40320)
-      )
-      .addStringOption(o =>
-        o.setName('reason').setDescription('Reason').setRequired(true)
-      ),
-
-    new SlashCommandBuilder()
-      .setName('warn')
-      .setDescription('Warn a member.')
-      .addUserOption(o =>
-        o.setName('user').setDescription('Member').setRequired(true)
-      )
-      .addStringOption(o =>
-        o.setName('reason').setDescription('Reason').setRequired(true)
-      ),
-
-    new SlashCommandBuilder()
-      .setName('clear')
-      .setDescription('Delete messages.')
+        o.setName('minutes').setDescription('Duration in minutes')
+          .setRequired(true).setMinValue(1).setMaxValue(40320))
+      .addStringOption(reasonOpt()),
+    command('untimeout', 'Remove a timeout.').addUserOption(userOpt()).addStringOption(reasonOpt()),
+    command('warn', 'Warn a member.').addUserOption(userOpt()).addStringOption(reasonOpt()),
+    command('warnings', 'View a member\'s warnings.').addUserOption(userOpt()),
+    command('delwarn', 'Delete one warning.')
+      .addUserOption(userOpt()).addStringOption(textOpt('id', 'Warning ID', 12)),
+    command('clearwarnings', 'Delete all of a member\'s warnings.').addUserOption(userOpt()),
+    command('clear', 'Delete messages.')
       .addIntegerOption(o =>
-        o.setName('amount')
-          .setDescription('Number of messages')
-          .setRequired(true)
-          .setMinValue(1)
-          .setMaxValue(100)
-      ),
+        o.setName('amount').setDescription('Messages to check')
+          .setRequired(true).setMinValue(1).setMaxValue(100))
+      .addUserOption(userOpt(false)),
+    command('slowmode', 'Set slowmode here (0 turns it off).')
+      .addIntegerOption(o =>
+        o.setName('seconds').setDescription('Seconds')
+          .setRequired(true).setMinValue(0).setMaxValue(21600)),
+    command('lock', 'Stop everyone sending messages here.'),
+    command('unlock', 'Unlock this channel.'),
+    command('hide', 'Hide this channel from everyone.'),
+    command('unhide', 'Reset this channel\'s visibility.'),
+    command('nick', 'Change or reset a nickname.')
+      .addUserOption(userOpt())
+      .addStringOption(o => o.setName('nickname').setDescription('Leave empty to reset').setMaxLength(32)),
+    command('role', 'Add or remove a role.')
+      .addSubcommand(s => s.setName('add').setDescription('Give a role.')
+        .addUserOption(userOpt())
+        .addRoleOption(o => o.setName('role').setDescription('Role').setRequired(true)))
+      .addSubcommand(s => s.setName('remove').setDescription('Remove a role.')
+        .addUserOption(userOpt())
+        .addRoleOption(o => o.setName('role').setDescription('Role').setRequired(true))),
+    command('vckick', 'Disconnect a member from voice.').addUserOption(userOpt()),
+    command('vcmute', 'Server mute a member in voice.').addUserOption(userOpt()),
+    command('vcunmute', 'Remove a voice server mute.').addUserOption(userOpt()),
   ];
+}
+
+function utilityCommands() {
+  return [
+    command('announce', 'Post an announcement panel.')
+      .addStringOption(textOpt('title', 'Title', 200))
+      .addStringOption(textOpt('message', 'Message'))
+      .addChannelOption(o =>
+        o.setName('channel').setDescription('Where to post')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
+    command('poll', 'Create a poll.')
+      .addStringOption(textOpt('question', 'Question', 300))
+      .addStringOption(textOpt('option1', 'First answer', 55))
+      .addStringOption(textOpt('option2', 'Second answer', 55)),
+    command('players', 'List players in the ER:LC server.'),
+    command('queue', 'View the ER:LC queue.'),
+    command('membercount', 'View the member count.'),
+    command('roleinfo', 'View information about a role.')
+      .addRoleOption(o => o.setName('role').setDescription('Role').setRequired(true)),
+    command('help', 'List all commands.'),
+  ];
+}
+
+// Commands handled below, and who can use them
+const MOD_COMMANDS = [
+  'kick', 'timeout', 'untimeout', 'warn', 'warnings', 'clear', 'slowmode',
+  'nick', 'vckick', 'vcmute', 'vcunmute',
+];
+const ADMIN_COMMANDS = [
+  'ban', 'softban', 'unban', 'delwarn', 'clearwarnings', 'lock', 'unlock',
+  'hide', 'unhide', 'role', 'announce', 'poll',
+];
+const PUBLIC_COMMANDS = ['players', 'queue', 'membercount', 'roleinfo', 'help'];
+
+// Staff cannot act on themselves, the owner, or anyone ranked at or above them
+function outranks(actor, target) {
+  const { guild } = actor;
+  if (target.id === actor.id || target.id === guild.ownerId) return false;
+  if (actor.id === guild.ownerId) return true;
+  return actor.roles.highest.comparePositionTo(target.roles.highest) > 0;
+}
+
+async function logAction(interaction, text) {
+  if (!E.MOD_LOG_CHANNEL_ID) return;
+
+  try {
+    const channel = await interaction.guild.channels.fetch(E.MOD_LOG_CHANNEL_ID);
+    await channel.send({
+      ...v2Options(createPanel(
+        'Moderation Log',
+        `${text}\n**Moderator:** ${interaction.user}\n` +
+          `**Channel:** ${interaction.channel}\n` +
+          `**Date:** <t:${Math.floor(Date.now() / 1000)}:F>`,
+        '', [], false
+      )),
+      allowedMentions: { parse: [] },
+    });
+  } catch (error) {
+    console.error('Mod log failed:', error.message);
+  }
+}
+
+async function handleExtraCommand(interaction) {
+  const name = interaction.commandName;
+  const { guild, channel, options, member: actor } = interaction;
+
+  if (ADMIN_COMMANDS.includes(name) && !isStaff(actor)) {
+    return replyV2(interaction, errorMessage('You do not have permission to use this command.'));
+  }
+  if (MOD_COMMANDS.includes(name) && !isMod(actor)) {
+    return replyV2(interaction, errorMessage('You do not have permission to use this command.'));
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral | V2 });
+
+  const fail = text => replyV2(interaction, errorMessage(text));
+  const done = text => replyV2(interaction, successMessage(text));
+  const info = (title, text) => replyV2(interaction, createPanel(title, text));
+
+  const user = options.getUser('user');
+  const member = user ? await guild.members.fetch(user.id).catch(() => null) : null;
+  const reason = options.getString('reason');
+  const auditReason = `${interaction.user.tag}: ${reason || name}`.slice(0, 500);
+
+  // Hierarchy check for every command that changes something about a member
+  const targeted = [
+    'kick', 'ban', 'softban', 'timeout', 'untimeout', 'warn', 'nick',
+    'vckick', 'vcmute', 'vcunmute',
+  ];
+  if (targeted.includes(name) && member && !outranks(actor, member)) {
+    return fail('You cannot use this on yourself or someone ranked at or above you.');
+  }
+
+  const finish = async (result, logText = result) => {
+    await logAction(interaction, logText);
+    return done(result);
+  };
+
+  switch (name) {
+    case 'kick':
+      if (!member?.kickable) return fail('I cannot kick this member.');
+      await member.kick(auditReason);
+      return finish(`**${user.tag}** was kicked.\n**Reason:** ${safeText(reason)}`);
+
+    case 'ban':
+      if (member && !member.bannable) return fail('I cannot ban this member.');
+      await guild.members.ban(user.id, { reason: auditReason });
+      return finish(`**${user.tag}** was banned.\n**Reason:** ${safeText(reason)}`);
+
+    case 'softban':
+      if (!member?.bannable) return fail('I cannot softban this member.');
+      await guild.members.ban(user.id, { reason: auditReason, deleteMessageSeconds: 86400 });
+      await guild.members.unban(user.id, auditReason);
+      return finish(`**${user.tag}** was softbanned.\n**Reason:** ${safeText(reason)}`);
+
+    case 'unban': {
+      const id = options.getString('user_id').trim();
+      const removed = await guild.members.unban(id, auditReason).then(() => true).catch(() => false);
+      if (!removed) return fail('Could not unban. Check the ID and that the user is banned.');
+      return finish(`<@${id}> was unbanned.\n**Reason:** ${safeText(reason)}`);
+    }
+
+    case 'timeout': {
+      if (!member?.moderatable) return fail('I cannot timeout this member.');
+      const minutes = options.getInteger('minutes');
+      await member.timeout(minutes * 60000, auditReason);
+      return finish(`**${user.tag}** was timed out for **${minutes} minutes**.\n**Reason:** ${safeText(reason)}`);
+    }
+
+    case 'untimeout':
+      if (!member?.moderatable) return fail('I cannot change this member\'s timeout.');
+      await member.timeout(null, auditReason);
+      return finish(`Timeout removed from **${user.tag}**.\n**Reason:** ${safeText(reason)}`);
+
+    case 'warn': {
+      if (!member) return fail('That user is not in the server.');
+      const data = loadWarnings();
+      const key = `${guild.id}:${user.id}`;
+      const id = Date.now().toString(36).toUpperCase();
+      (data[key] ||= []).push({ id, reason, by: interaction.user.id, at: Date.now() });
+      saveWarnings(data);
+
+      const dm = await user.send(v2Options(createPanel(
+        'Warning Issued',
+        `**Server:** ${guild.name}\n**Reason:** ${safeText(reason)}\n**Issued by:** ${interaction.user}`,
+        banner('STAFF_BANNER')
+      ))).catch(() => null);
+
+      const text = `${user} was warned (ID \`${id}\`, total ${data[key].length}).\n**Reason:** ${safeText(reason)}`;
+      return finish(`${text}\n**Member DM:** ${dm ? 'Delivered' : 'Could not deliver'}`, text);
+    }
+
+    case 'warnings': {
+      const list = loadWarnings()[`${guild.id}:${user.id}`] || [];
+      const lines = list.slice(-10).map(w =>
+        `\`${w.id}\` <t:${Math.floor(w.at / 1000)}:d> by <@${w.by}>\n${safeText(w.reason, 250)}`);
+      return info('Warnings', `${user} has **${list.length}** warning(s).\n\n${lines.join('\n\n')}`);
+    }
+
+    case 'delwarn': {
+      const data = loadWarnings();
+      const key = `${guild.id}:${user.id}`;
+      const id = options.getString('id').trim().toUpperCase();
+      const list = data[key] || [];
+      const remaining = list.filter(w => w.id !== id);
+      if (remaining.length === list.length) return fail('No warning with that ID.');
+      data[key] = remaining;
+      saveWarnings(data);
+      return finish(`Deleted warning \`${id}\` from ${user}.`);
+    }
+
+    case 'clearwarnings': {
+      const data = loadWarnings();
+      delete data[`${guild.id}:${user.id}`];
+      saveWarnings(data);
+      return finish(`Cleared all warnings for ${user}.`);
+    }
+
+    case 'clear': {
+      const amount = options.getInteger('amount');
+      let target = amount;
+      if (user) {
+        const recent = await channel.messages.fetch({ limit: amount });
+        target = recent.filter(m => m.author.id === user.id);
+      }
+      const deleted = await channel.bulkDelete(target, true);
+      return finish(`Deleted **${deleted.size} messages**${user ? ` from ${user}` : ''}.`);
+    }
+
+    case 'slowmode': {
+      const seconds = options.getInteger('seconds');
+      await channel.setRateLimitPerUser(seconds, auditReason);
+      return finish(`Slowmode set to **${seconds} seconds**.`);
+    }
+
+    case 'lock':
+    case 'unlock':
+      // null returns the permission to its default
+      await channel.permissionOverwrites.edit(
+        guild.roles.everyone,
+        { SendMessages: name === 'lock' ? false : null },
+        { reason: auditReason }
+      );
+      return finish(`Channel **${name}ed**.`);
+
+    case 'hide':
+    case 'unhide':
+      await channel.permissionOverwrites.edit(
+        guild.roles.everyone,
+        { ViewChannel: name === 'hide' ? false : null },
+        { reason: auditReason }
+      );
+      return finish(`Channel **${name === 'hide' ? 'hidden' : 'visibility reset'}**.`);
+
+    case 'nick': {
+      if (!member?.manageable) return fail('I cannot change this nickname.');
+      const nickname = options.getString('nickname');
+      await member.setNickname(nickname, auditReason);
+      return finish(`Nickname for ${user} ${nickname ? `set to **${safeText(nickname)}**` : 'reset'}.`);
+    }
+
+    case 'role': {
+      const action = options.getSubcommand();
+      const role = options.getRole('role');
+      if (!member) return fail('That user is not in the server.');
+      if (!role.editable) return fail('I cannot manage that role. Move my role above it.');
+      if (actor.id !== guild.ownerId && actor.roles.highest.comparePositionTo(role) <= 0) {
+        return fail('You can only manage roles below your highest role.');
+      }
+      await member.roles[action](role, auditReason);
+      return finish(`${role} ${action === 'add' ? 'given to' : 'removed from'} ${user}.`);
+    }
+
+    case 'vckick':
+    case 'vcmute':
+    case 'vcunmute':
+      if (!member?.voice.channel) return fail('That member is not in a voice channel.');
+      if (name === 'vckick') await member.voice.disconnect(auditReason);
+      else await member.voice.setMute(name === 'vcmute', auditReason);
+      return finish(`\`/${name}\` used on ${user}.`);
+
+    case 'announce': {
+      const target = options.getChannel('channel') || channel;
+      await target.send({
+        ...v2Options(createPanel(
+          safeText(options.getString('title')),
+          safeText(options.getString('message')),
+          banner('ANNOUNCEMENT_BANNER')
+        )),
+        allowedMentions: { parse: [] },
+      });
+      return finish(`Announcement posted in ${target}.`);
+    }
+
+    case 'poll':
+      await channel.send({
+        poll: {
+          question: { text: options.getString('question') },
+          answers: [
+            { text: options.getString('option1') },
+            { text: options.getString('option2') },
+          ],
+          duration: 24,
+          allowMultiselect: false,
+        },
+      });
+      return done('Poll posted. It runs for 24 hours.');
+
+    case 'players':
+    case 'queue': {
+      const data = await getERLCData().catch(() => null);
+      if (!data) return fail('Could not reach the ER:LC server.');
+      if (name === 'queue') {
+        return info('Server Queue', `**${getQueue(data).length}** player(s) waiting.`);
+      }
+      const players = getPlayers(data);
+      const names = players.map(p => String(p.Player || 'Unknown').split(':')[0]);
+      return info(
+        'Players In-Game',
+        `**${players.length}/${PLAYER_CAPACITY}**\n${safeText(names.join(', '))}`
+      );
+    }
+
+    case 'membercount':
+      return info('Member Count', `**${guild.memberCount}** members.`);
+
+    case 'roleinfo': {
+      const role = options.getRole('role');
+      return info(
+        'Role Information',
+        `**Role:** ${role}\n**ID:** ${role.id}\n**Colour:** ${role.hexColor}\n` +
+          `**Created:** <t:${Math.floor(role.createdTimestamp / 1000)}:F>`
+      );
+    }
+
+    case 'help':
+      return info(
+        'Commands',
+        commands.map(c => `\`/${c.name}\` ${c.description}`).join('\n') +
+          '\n\n**Staff prefix commands:** `!dm` `!say` `!dashboard` `!verifypanel` ' +
+          '`!sessionpanel` `!ticketpanel` `!prtypanel`'
+      );
+  }
 }
 
 // ==========================================
@@ -1534,6 +1872,7 @@ function recordPanel(title, intro, fields) {
 
 const commands = [
   ...moderationCommands(),
+  ...utilityCommands(),
 
   new SlashCommandBuilder()
     .setName('session-start')
@@ -1651,12 +1990,50 @@ async function registerCommands() {
 // PREFIX COMMANDS
 // ==========================================
 
+// Usage: !dm @user your message   (a user ID also works)
+async function handleDmCommand(message, content) {
+  const match = content.match(/^!dm\s+(?:<@!?(\d+)>|(\d{17,20}))\s+([\s\S]+)$/i);
+  const notice = text =>
+    message.channel.send({ content: text, allowedMentions: { parse: [] } });
+
+  if (!match) return notice('Usage: `!dm @user your message`');
+
+  const userId = match[1] || match[2];
+
+  // Only members of this server can be messaged
+  const target = await message.guild.members.fetch(userId).catch(() => null);
+  if (!target) return notice('That user is not in this server.');
+
+  const sent = await target
+    .send({
+      content: `**Message from ${message.guild.name} staff:**\n${match[3].slice(0, 1800)}`,
+      allowedMentions: { parse: [] },
+    })
+    .catch(() => null);
+
+  if (!sent) return notice(`Could not DM ${target}. Their DMs may be closed.`);
+
+  await message.delete().catch(() => {});
+  await logAction(
+    { guild: message.guild, user: message.author, channel: message.channel },
+    `**DM sent to** ${target}\n**Message:** ${safeText(match[3], 1000)}`
+  );
+  return notice(`DM sent to ${target}.`);
+}
+
 client.on('messageCreate', async message => {
   if (!message.guild || message.author.bot) return;
 
   const content = message.content.trim();
 
   try {
+    if (/^!dm(\s|$)/i.test(content)) {
+      if (!isStaff(message.member)) return;
+
+      await handleDmCommand(message, content);
+      return;
+    }
+
     if (content === `${PREFIX}dashboard`) {
       if (!isStaff(message.member)) return;
 
@@ -1781,14 +2158,21 @@ client.on('interactionCreate', async interaction => {
     // SLASH COMMANDS
     if (!interaction.isChatInputCommand()) return;
 
+    if (!interaction.inCachedGuild()) {
+      return replyV2(interaction, errorMessage('Use commands inside the server.'));
+    }
+
     const command = interaction.commandName;
 
+    if (
+      MOD_COMMANDS.includes(command) ||
+      ADMIN_COMMANDS.includes(command) ||
+      PUBLIC_COMMANDS.includes(command)
+    ) {
+      return await handleExtraCommand(interaction);
+    }
+
     const staffCommands = [
-      'ban',
-      'kick',
-      'timeout',
-      'warn',
-      'clear',
       'promote',
       'infraction',
       'session-start',
@@ -1865,117 +2249,6 @@ client.on('interactionCreate', async interaction => {
       return replyV2(
         interaction,
         createPanel('Pong!', `**API Latency:** ${client.ws.ping}ms`)
-      );
-    }
-
-    if (command === 'kick') {
-      const user = interaction.options.getUser('user');
-      const reason = interaction.options.getString('reason');
-
-      const member = await interaction.guild.members
-        .fetch(user.id)
-        .catch(() => null);
-
-      if (!member || !member.kickable) {
-        return replyV2(
-          interaction,
-          errorMessage('I cannot kick this member.')
-        );
-      }
-
-      await member.kick(reason);
-
-      return replyV2(
-        interaction,
-        successMessage(`**${user.tag}** was kicked.\n**Reason:** ${reason}`)
-      );
-    }
-
-    if (command === 'ban') {
-      const user = interaction.options.getUser('user');
-      const reason = interaction.options.getString('reason');
-
-      const member = await interaction.guild.members
-        .fetch(user.id)
-        .catch(() => null);
-
-      if (member && !member.bannable) {
-        return replyV2(
-          interaction,
-          errorMessage('I cannot ban this member.')
-        );
-      }
-
-      await interaction.guild.members.ban(user.id, { reason });
-
-      return replyV2(
-        interaction,
-        successMessage(`**${user.tag}** was banned.\n**Reason:** ${reason}`)
-      );
-    }
-
-    if (command === 'timeout') {
-      const user = interaction.options.getUser('user');
-      const minutes = interaction.options.getInteger('minutes');
-      const reason = interaction.options.getString('reason');
-
-      const member = await interaction.guild.members
-        .fetch(user.id)
-        .catch(() => null);
-
-      if (!member || !member.moderatable) {
-        return replyV2(
-          interaction,
-          errorMessage('I cannot timeout this member.')
-        );
-      }
-
-      await member.timeout(minutes * 60 * 1000, reason);
-
-      return replyV2(
-        interaction,
-        successMessage(
-          `**${user.tag}** was timed out for **${minutes} minutes**.\n` +
-          `**Reason:** ${reason}`
-        )
-      );
-    }
-
-    if (command === 'warn') {
-      const user = interaction.options.getUser('user');
-      const reason = interaction.options.getString('reason');
-
-      const container = createPanel(
-        'Warning Issued',
-        `**User:** ${user}\n` +
-          `**Reason:** ${safeText(reason)}\n` +
-          `**Issued by:** ${interaction.user}`,
-        banner('STAFF_BANNER')
-      );
-
-      const dm = await user.send(v2Options(container)).catch(() => null);
-
-      return replyV2(
-        interaction,
-        successMessage(
-          `Warning issued to ${user}.\n` +
-          `Member DM: ${dm ? 'Delivered' : 'Could not deliver'}`
-        )
-      );
-    }
-
-    if (command === 'clear') {
-      const amount = interaction.options.getInteger('amount');
-
-      await interaction.deferReply({
-        flags: MessageFlags.Ephemeral | V2,
-      });
-
-      const deleted = await interaction.channel.bulkDelete(amount, true);
-
-      return replyV2(
-        interaction,
-        successMessage(`Deleted **${deleted.size} messages**.`)
       );
     }
 
